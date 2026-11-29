@@ -12,12 +12,7 @@ PythonBluetoothGattCallback) are not in the APK.
 """
 from __future__ import annotations
 
-import os
-import sys
-import tarfile
-import tempfile
-import traceback
-import zipfile
+import glob, os, shutil, subprocess, sys, tarfile, tempfile, traceback, zipfile
 
 # Pure-Python packages the SCAN path needs. typing_extensions is required
 # by bleak 1.1.1 on CPython 3.11 (the p4a runtime). Buildozer does not
@@ -140,17 +135,14 @@ def check_dex(apk):
 
 def _dexdump_classes(apk):
     """Return lines from dexdump/apkanalyzer if a tool is available; else []."""
-    import shutil, subprocess, tempfile
     lines = []
     dexdump = shutil.which("dexdump")
     if not dexdump:
         sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ""
         candidates = []
         if sdk:
-            import glob
             candidates.extend(sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "dexdump"))))
         home = os.path.expanduser("~/.buildozer/android/platform/android-sdk")
-        import glob
         candidates.extend(sorted(glob.glob(os.path.join(home, "build-tools", "*", "dexdump"))))
         if candidates:
             dexdump = candidates[-1]
@@ -192,6 +184,7 @@ def main(argv):
     if not os.path.isfile(apk):
         print("APK not found:", apk, file=sys.stderr)
         return 2
+    dex_ok = check_dex(apk)
     with tempfile.TemporaryDirectory(prefix="apk-imports-") as tmp:
         site, stdlib, modules, app, which = _extract(apk, tmp)
         print("bundle:", which)
@@ -238,7 +231,6 @@ def main(argv):
             print("FAIL APK Python bundle is missing:", ", ".join(sorted(set(failed))))
         else:
             print("OK APK bundle has typing_extensions, bleak, spherov2, certifi, transforms3d")
-    dex_ok = check_dex(apk)
     if failed or not dex_ok:
         return 1
     return 0
