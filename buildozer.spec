@@ -12,10 +12,14 @@ version.filename = %(source.dir)s/droid_commander.py
 requirements = python3,pygame,numpy==1.22.3,cython,pyjnius,android,bleak==1.1.1,spherov2==0.12.1,transforms3d
 presplash.filename = %(source.dir)s/packaging/bot-commander.png
 icon.filename = %(source.dir)s/packaging/bot-commander.png
-# p4a v2024.01.21 accepts a single --orientation. The hook sets
-# android:screenOrientation=fullSensor so ChromeOS freeform / flips still work;
-# the UI letterboxes if the window shape changes.
+# p4a v2024.01.21 accepts a single --orientation; manifest.orientation is
+# written into the APK (fullSensor keeps ChromeOS freeform / flips working).
+# The hook also sets this after the manifest is generated, in case the flag
+# is ignored. The UI letterboxes if the window shape changes.
 orientation = landscape
+android.manifest.orientation = fullSensor
+android.extra_manifest_xml = packaging/android/extra_manifest.xml
+android.extra_manifest_application_arguments = packaging/android/application_args.txt
 fullscreen = 0
 # SIDEload APK (not a Play Store AAB)
 android.release_artifact = apk

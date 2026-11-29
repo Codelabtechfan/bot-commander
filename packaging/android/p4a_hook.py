@@ -50,6 +50,9 @@ def _patch_file(path):
                 want = set(v.split("|"))
                 return 'android:configChanges="' + "|".join(sorted(have | want)) + '"'
             txt = re.sub(r'android:configChanges="([^"]*)"', _merge, txt, count=1)
+        elif k == "android:screenOrientation" and "android:screenOrientation" in txt:
+            # p4a writes a single orientation first; replace it with fullSensor
+            txt = re.sub(r'android:screenOrientation="[^"]*"', k + '="' + v + '"', txt, count=1)
         elif k not in txt.split("<activity", 1)[-1] if "<activity" in txt else True:
             txt = re.sub(r"<activity\b", "<activity " + k + '="' + v + '"', txt, count=1)
     if "WindowManagerPreference:FreeformWindowSize" not in txt:
@@ -76,22 +79,49 @@ def _find_manifests(root):
     return found
 
 
-def before_apk_build(ctx):
+def _patch_all(ctx, when):
+    """Patch every app manifest we can see. p4a writes src/main/AndroidManifest.xml
+    during parse_args_and_make_package, which is AFTER before_apk_build, so
+    after_apk_build / before_apk_assemble are the hooks that actually catch it.
+    """
     roots = []
     for attr in ("dist_dir", "build_dir", "apk_dir"):
         v = getattr(ctx, attr, None)
         if v:
             roots.append(v)
-    # also search common p4a layout next to cwd
-    for extra in (os.getcwd(), os.path.join(os.getcwd(), ".buildozer")):
+    # cwd is the dist dir during apk packaging
+    for extra in (os.getcwd(), os.path.join(os.getcwd(), "src", "main"),
+                  os.path.join(os.getcwd(), ".buildozer")):
         roots.append(extra)
+    # Prefer the gradle app manifest if it already exists
+    preferred = [
+        os.path.join(os.getcwd(), "src", "main", "AndroidManifest.xml"),
+    ]
+    dist = getattr(ctx, "dist_dir", None)
+    if dist:
+        preferred.append(os.path.join(dist, "src", "main", "AndroidManifest.xml"))
     seen = set()
+    paths = list(preferred)
     for root in roots:
-        for path in _find_manifests(root):
-            if path not in seen:
-                seen.add(path)
-                try:
-                    if _patch_file(path):
-                        print("p4a_hook: patched", path)
-                except Exception as e:
-                    print("p4a_hook: failed", path, e)
+        paths.extend(_find_manifests(root))
+    for path in paths:
+        if not path or path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            if _patch_file(path):
+                print("p4a_hook: patched (%s)" % when, path)
+        except Exception as e:
+            print("p4a_hook: failed (%s)" % when, path, e)
+
+
+def before_apk_build(ctx):
+    _patch_all(ctx, "before_apk_build")
+
+
+def after_apk_build(ctx):
+    _patch_all(ctx, "after_apk_build")
+
+
+def before_apk_assemble(ctx):
+    _patch_all(ctx, "before_apk_assemble")
