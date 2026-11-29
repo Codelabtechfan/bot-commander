@@ -46,7 +46,7 @@ jobs:
       - name: Install packagers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev fakeroot zstd wget file
+          sudo apt-get install -y --no-install-recommends dpkg-dev fakeroot zstd wget file desktop-file-utils
       - run: pip install -r requirements.txt "pyinstaller>=6.10"
       - name: PyInstaller
         run: >
