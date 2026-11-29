@@ -13,6 +13,7 @@ FEATURES = """
 
 ACTIVITY_ATTRS = {
     "android:resizeableActivity": "true",
+    "android:screenOrientation": "fullSensor",
     "android:configChanges": "orientation|keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|uiMode|navigation|density",
 }
 
@@ -66,7 +67,12 @@ def _find_manifests(root):
     for dirpath, _, files in os.walk(root):
         for n in files:
             if n == "AndroidManifest.xml":
-                found.append(os.path.join(dirpath, n))
+                path = os.path.join(dirpath, n)
+                low = path.replace("\\", "/").lower()
+                # skip third-party / test manifests inside SDL and image libs
+                if any(s in low for s in ("/androidtest/", "/external/", "/libavif/", "/src/androidtest")):
+                    continue
+                found.append(path)
     return found
 
 

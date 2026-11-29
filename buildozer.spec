@@ -12,8 +12,10 @@ version.filename = %(source.dir)s/droid_commander.py
 requirements = python3,pygame,numpy==1.22.3,cython,pyjnius,android,bleak==1.1.1,spherov2==0.12.1,transforms3d
 presplash.filename = %(source.dir)s/packaging/bot-commander.png
 icon.filename = %(source.dir)s/packaging/bot-commander.png
-# All orientations so ChromeOS freeform / flip windows work; we letterbox the UI.
-orientation = landscape, portrait, landscape-reverse, portrait-reverse
+# p4a v2024.01.21 accepts a single --orientation. The hook sets
+# android:screenOrientation=fullSensor so ChromeOS freeform / flips still work;
+# the UI letterboxes if the window shape changes.
+orientation = landscape
 fullscreen = 0
 # SIDEload APK (not a Play Store AAB)
 android.release_artifact = apk
@@ -25,7 +27,8 @@ android.accept_sdk_license = True
 # Phones (arm64) + Chromebooks / emulators (x86_64)
 android.archs = arm64-v8a, x86_64
 android.permissions = INTERNET,BLUETOOTH,BLUETOOTH_ADMIN,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,BLUETOOTH_SCAN,BLUETOOTH_CONNECT
-android.features = android.hardware.touchscreen:required=false,android.hardware.touchscreen.multitouch:required=false,android.hardware.telephony:required=false,android.hardware.bluetooth:required=false,android.hardware.bluetooth_le:required=false,android.hardware.gamepad:required=false
+# Do not use android.features: p4a v2024.01.21 does not accept --feature.
+# uses-feature required=false (Chromebook / no telephony) is injected by p4a_hook.py.
 android.supports_screens = small,normal,large,xlarge
 android.wakelock = True
 android.meta_data = WindowManagerPreference:FreeformWindowSize=tablet,WindowManagerPreference:FreeformWindowOrientation=landscape
