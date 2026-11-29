@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -460,23 +460,27 @@ class FreshBleakAdapter:
         self._loop = asyncio.new_event_loop()
         self._lock = threading.Lock()
         breadcrumb("connect: adapter init %s" % address)
-        started = False
-        if is_android():
-            try:
-                from android_bleak import start_app_java_thread
-                self._thread = start_app_java_thread(self._loop.run_forever, "bleak-loop")
-                started = True
-                log("[ble] asyncio loop on app Java thread")
-            except Exception as e:
-                log("[ble] Java loop thread failed, Python thread fallback (JNI still hopped): %r" % e)
-        if not started:
-            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="bleak-loop")
-            self._thread.start()
+        # Always a Python thread for the asyncio loop. In v1.6.5,
+        # start_app_java_thread posted a PythonJavaClass + Java Thread.start
+        # onto the SDL activity thread (pump_android_jobs). That native-crashed
+        # on Chromebook during SpheroEduAPI.__enter__ / adapter init
+        # (faulthandler: current thread in android_bleak.py, worker in
+        # sphero_edu.py:119). All JNI is hopped to the BLE HandlerThread.
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="bleak-loop")
+        self._thread.start()
         breadcrumb("connect: constructing BleakClient %s" % address)
-        try:
-            self._dev = bleak.BleakClient(address, timeout=10.0, winrt={"use_cached_services": False})
-        except TypeError:
-            self._dev = bleak.BleakClient(address, timeout=10.0)
+
+        def _make_client():
+            try:
+                return bleak.BleakClient(address, timeout=10.0, winrt={"use_cached_services": False})
+            except TypeError:
+                return bleak.BleakClient(address, timeout=10.0)
+
+        if is_android():
+            from android_bleak import run_on_ble_handler
+            self._dev = run_on_ble_handler(_make_client)
+        else:
+            self._dev = _make_client()
         breadcrumb("connect: BleakClient.connect() %s" % address)
         try:
             self._exec(self._dev.connect(), 25)
@@ -1349,8 +1353,48 @@ def request_android_permissions():
         request_permissions(perms)
 
 
+def wrap_text_lines(lines, font, max_w):
+    """Split log lines so they fit in the Debug log view (no mid-line crop)."""
+    out = []
+    if max_w < 8:
+        max_w = 8
+    for raw in lines:
+        ln = (raw or "").replace("\t", "    ")
+        if not ln:
+            out.append("")
+            continue
+        try:
+            fits = font.size(ln)[0] <= max_w
+        except Exception:
+            fits = len(ln) <= 80
+        if fits:
+            out.append(ln)
+            continue
+        start = 0
+        n = len(ln)
+        while start < n:
+            lo, hi = 1, n - start
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                chunk = ln[start:start + mid]
+                try:
+                    ok = font.size(chunk)[0] <= max_w
+                except Exception:
+                    ok = len(chunk) <= 80
+                if ok:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo < 1:
+                lo = 1
+            out.append(ln[start:start + lo])
+            start += lo
+    return out
+
+
 # ---------------------------------------------------------------- GUI
-def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
+def run_gui(
+demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     import pygame
     import modes, band as bandmod, updater as updmod, keybinds as kbmod, matrix as mxmod, robot_ui as rui
     pygame.init()
@@ -1798,17 +1842,23 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     LOG_VIEW = pygame.Rect(346, 168, 488, 516)
 
     def log_file_text():
-        lp = os.path.join(data_dir(), "log.txt")
-        try:
-            with open(lp, encoding="utf-8", errors="replace") as f:
-                return f.read()
-        except Exception as e:
-            return "(could not read log: %s)" % e
+        """Full log plus crash note / dump, so Copy/Share is not truncated."""
+        parts = []
+        for name in ("crash_note.txt", "crash.txt", "log.txt"):
+            path = os.path.join(data_dir(), name)
+            try:
+                if os.path.exists(path) and os.path.getsize(path):
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        body = f.read()
+                    if not body.endswith("\n"):
+                        body += "\n"
+                    parts.append("===== %s =====\n%s" % (name, body))
+            except Exception as e:
+                parts.append("===== %s =====\n(could not read: %s)\n" % (name, e))
+        return "".join(parts) if parts else "(no log yet)"
 
     def draw_log():
         text("Debug log", (346, 104), FB, ACC)
-        if state.get("crash_note"):
-            text(state["crash_note"][:110], (520, 70), FS, (255, 120, 120))
         lp = os.path.join(data_dir(), "log.txt")
         text("File: " + lp, (346, 138), FS, DIM)
         def open_folder():
@@ -1858,12 +1908,16 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         if frame % 20 == 0 or "loglines" not in state:
             try:
                 with open(lp, encoding="utf-8", errors="replace") as f:
-                    state["loglines"] = f.read().splitlines()[-2000:] or ["(log is empty)"]
+                    raw_lines = f.read().splitlines()[-2000:] or ["(log is empty)"]
             except Exception:
-                state["loglines"] = ["(no log yet)"]
-        lines = state["loglines"]
-        lh = 18
+                raw_lines = ["(no log yet)"]
+            note = state.get("crash_note")
+            if note:
+                raw_lines = ["LAST CRASH NOTE: " + note, ""] + raw_lines
+            state["loglines"] = raw_lines
         view = LOG_VIEW
+        lines = wrap_text_lines(state["loglines"], FS, view.w - 18)
+        lh = 18
         max_scroll = max(0, len(lines) * lh - view.h)
         scroll = max(0, min(int(state.get("log_scroll", max_scroll)), max_scroll))
         state["log_scroll"] = scroll
@@ -1874,7 +1928,10 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         for ln in lines:
             if y + lh >= view.y and y <= view.bottom:
                 col = (255, 120, 120) if ("FAIL" in ln or "error" in ln.lower() or "CRASH" in ln or "crumb" in ln.lower() or "JAVA CRASH" in ln) else TXT
-                screen.blit(FS.render(ln[:120], True, col), (view.x + 6, y))
+                try:
+                    screen.blit(FS.render(ln, True, col), (view.x + 6, y))
+                except Exception:
+                    screen.blit(FS.render(ln[:80], True, col), (view.x + 6, y))
             y += lh
         screen.set_clip(None)
         if max_scroll:

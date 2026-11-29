@@ -285,7 +285,15 @@ def run_on_ble_handler(fn, timeout=30):
 
 
 def start_app_java_thread(target, name="botcommander-ble"):
-    """Start a Java thread that runs the Python target with the app ClassLoader."""
+    """Start a Java thread that runs the Python target with the app ClassLoader.
+
+    Do not call this from a worker that posts back onto the SDL activity
+    thread during the pygame loop. In v1.6.5, constructing a PythonJavaClass
+    Runnable and Thread.start() inside pump_android_jobs caused a native
+    crash on Chromebook (faulthandler current thread in this function,
+    worker in SpheroEduAPI.__enter__ / adapter init). Prefer a plain
+    Python thread plus run_on_ble_handler() for JNI.
+    """
     if not is_android():
         t = threading.Thread(target=target, name=name, daemon=True)
         t.start()
