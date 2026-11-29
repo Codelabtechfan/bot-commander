@@ -1,5 +1,6 @@
 """Window modes (Windowed / Full window / Fullscreen) + scaling of the fixed-size UI canvas to any window size."""
 import json, os, sys
+from compat import is_android
 
 MODES = ["Windowed", "Full window", "Fullscreen"]
 BASE = (1180, 720)
@@ -78,6 +79,34 @@ def apply_mode(pygame, mode, window_size):
 
 
 def _apply(pygame, mode, window_size):
+    # Re-initialising the display can freeze or crash the SDL2 Android/ChromeOS
+    # window; just resize the existing surface there.
+    if is_android():
+        if not pygame.display.get_init():
+            pygame.display.init()
+        try:
+            desk = pygame.display.get_desktop_sizes()[0]
+        except Exception:
+            try:
+                desk = pygame.display.get_window_size()
+            except Exception:
+                desk = tuple(window_size or BASE)
+        flags = pygame.RESIZABLE
+        if mode == "Fullscreen":
+            flags = pygame.FULLSCREEN
+        size = desk if mode != "Windowed" else (
+            max(480, min((window_size or desk)[0], desk[0])),
+            max(300, min((window_size or desk)[1], desk[1])),
+        )
+        if mode == "Windowed" and (size[0] < 480 or size[1] < 300):
+            size = desk
+        win = pygame.display.set_mode(size, flags)
+        try:
+            from droid_commander import APP, VERSION
+            pygame.display.set_caption("%s %s" % (APP, VERSION))
+        except Exception:
+            pass
+        return win
     pygame.display.quit()
     for k in ("SDL_VIDEO_WINDOW_POS", "SDL_VIDEO_CENTERED"):
         os.environ.pop(k, None)

@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt "pyinstaller>=6.10"
-      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui droid_commander.py
+      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui --hidden-import compat droid_commander.py
       - name: Selftest built exe
         shell: pwsh
         run: |
@@ -56,7 +56,7 @@ jobs:
           --hidden-import modes --hidden-import band --hidden-import updater
           --hidden-import keybinds --hidden-import display --hidden-import battery
           --hidden-import bandprobe --hidden-import bots --hidden-import matrix
-          --hidden-import robot_ui
+          --hidden-import robot_ui --hidden-import compat
           droid_commander.py
       - name: Selftest built binary
         run: |
@@ -107,3 +107,88 @@ jobs:
             dist/linux/bot-commander-*-x86_64.pkg.tar.zst
             dist/linux/PKGBUILD
             dist/linux/bot-commander.install
+
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Install Buildozer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git unzip zip wget rsync \
+            autoconf automake libtool pkg-config zlib1g-dev libncurses5-dev \
+            cmake libffi-dev libssl-dev build-essential ccache libltdl-dev \
+            aapt || true
+          # aapt may live in this package on some images:
+          sudo apt-get install -y --no-install-recommends aapt 2>/dev/null || \
+            sudo apt-get install -y --no-install-recommends google-android-build-tools-installer 2>/dev/null || true
+          python -m pip install --upgrade pip
+          python -m pip install "buildozer==1.5.0" "cython>=0.29,<3.1" virtualenv
+      - name: Cache Buildozer / SDK / NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            .buildozer
+            ~/.buildozer
+          key: buildozer-${{ hashFiles('buildozer.spec', 'requirements.txt', 'packaging/android/**', 'compat.py') }}
+          restore-keys: |
+            buildozer-
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash packaging/android/build_apk.sh
+      - name: Check APK exists
+        run: |
+          v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
+          ls -lh dist/android
+          test -f dist/android/BotCommander-${v}.apk || test -f dist/android/BotCommander-${v}-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BotCommander-android
+          path: dist/android/*.apk
+
+  android-emu:
+    name: Install APK on emulator
+    needs: android
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    # KVM is not always available; don't fail the whole Build if the emulator cannot start.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: BotCommander-android, path: dist/android}
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4ci.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Install and launch APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          arch: x86_64
+          profile: pixel
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            set -e
+            APK=$(ls dist/android/BotCommander-*.apk | grep -v debug | head -n1)
+            test -n "$APK" || APK=$(ls dist/android/*.apk | head -n1)
+            echo "Installing $APK"
+            adb install -r "$APK"
+            adb shell am start -n org.codelabtechfan.botcommander/org.kivy.android.PythonActivity
+            sleep 12
+            adb shell pidof org.codelabtechfan.botcommander
+            adb logcat -d -t 80 'python:I' 'PythonActivity:I' '*:E' || true

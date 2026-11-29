@@ -6,6 +6,7 @@ overwritten — the releases page is opened instead so you can install the new
 package with your package manager.
 """
 import json, ntpath, os, posixpath, re, shutil, subprocess, sys, tarfile, tempfile, threading, urllib.request
+from compat import is_android
 
 REPO = "Codelabtechfan/bot-commander"
 API = "https://api.github.com/repos/%s/releases/latest" % REPO
@@ -26,9 +27,13 @@ def is_newer(remote, local):
 
 
 def normalize_platform(platform=None):
+    if platform is None and is_android():
+        return "android"
     p = (platform or sys.platform).lower()
     if p in ("win32", "windows", "nt"):
         return "windows"
+    if p in ("android",):
+        return "android"
     if p.startswith("linux"):
         return "linux"
     return p
@@ -83,6 +88,7 @@ def pick_asset(assets, platform=None, kind=None):
     Linux prefers an AppImage when the user is already running one, otherwise
     the portable tarball. .deb / .pkg.tar.zst are never chosen for in-app
     self-update (those need a package manager).
+    Android picks a .apk. Desktop platforms never return an APK.
     """
     assets = list(assets or [])
     plat = normalize_platform(platform)
@@ -113,6 +119,20 @@ def pick_asset(assets, platform=None, kind=None):
             return picked or _prefer(tarballs, ("linux", "x86_64"))
         picked = _prefer(tarballs, ("linux-x86_64.tar.gz", "linux", "x86_64"))
         return picked or _prefer(appimages, ("x86_64", "amd64"))
+
+    if plat == "android":
+        apks = [a for a in assets if _name(a).lower().endswith(".apk")]
+        if not apks:
+            return None
+        # Prefer a release APK named BotCommander*.apk over a -debug build.
+        for a in apks:
+            n = _name(a).lower()
+            if n.startswith("botcommander") and "debug" not in n:
+                return a
+        for a in apks:
+            if "debug" not in _name(a).lower():
+                return a
+        return apks[0]
 
     return None
 
@@ -148,6 +168,8 @@ class Updater:
             self.status, self.error = "offline", str(e)
 
     def can_self_update(self):
+        if normalize_platform() == "android":
+            return False  # can't swap the running APK; update_now opens the download
         return install_kind() in ("appimage", "user")
 
     def update_now(self):
@@ -155,7 +177,10 @@ class Updater:
             return
         if not self.can_self_update():
             import webbrowser
-            webbrowser.open(self.url or "https://github.com/%s/releases" % REPO); return
+            target = None
+            if self.asset:
+                target = self.asset.get("browser_download_url")
+            webbrowser.open(target or self.url or "https://github.com/%s/releases" % REPO); return
         self.status, self.progress = "downloading", 0.0
         threading.Thread(target=self._download, daemon=True).start()
 

@@ -3,9 +3,10 @@ and other Sphero robots (BOLT, BOLT+, Mini, SPRK+, Ollie, RVR and BLE Sphero 2.0
 Unofficial fan tool. Not affiliated with Sphero, Disney or Lucasfilm. Uses no movie assets."""
 import json, math, os, queue, random, shutil, subprocess, sys, threading, time, traceback
 import bots
+from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -22,7 +23,19 @@ def data_dir():
     Windows: %APPDATA%\\BotCommander (migrated from DroidCommander).
     Linux: $XDG_CONFIG_HOME/bot-commander or ~/.config/bot-commander
     (migrated from BotCommander or DroidCommander in the same config home).
+    Android: the app's private storage (ANDROID_PRIVATE / getFilesDir).
     """
+    if is_android():
+        base = os.environ.get("ANDROID_PRIVATE") or ""
+        if not base:
+            try:
+                from jnius import autoclass
+                base = autoclass("org.kivy.android.PythonActivity").mActivity.getFilesDir().getAbsolutePath()
+            except Exception:
+                base = os.path.join(os.path.expanduser("~"), "appdata")
+        d = os.path.join(base, "bot-commander")
+        os.makedirs(d, exist_ok=True)
+        return d
     if sys.platform == "win32":
         base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
         d = os.path.join(base, APP_FOLDER)
@@ -1054,12 +1067,39 @@ class DroidInteractions:
             self.next_talk = now + random.uniform(30, 60)
 
 
+# ---------------------------------------------------------------- Android runtime permissions
+def request_android_permissions():
+    """Ask for BLE permissions. Needed on Android 12+ (SCAN/CONNECT) and for
+    Location on older versions where a BLE scan is treated as a location scan."""
+    if not is_android():
+        return
+    try:
+        from android.permissions import request_permissions, Permission
+    except Exception as e:
+        log("android.permissions unavailable: %r" % e)
+        return
+    names = [
+        "BLUETOOTH", "BLUETOOTH_ADMIN",
+        "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION",
+        "BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "BLUETOOTH_ADVERTISE",
+        "INTERNET",
+    ]
+    perms = [getattr(Permission, n) for n in names if hasattr(Permission, n)]
+    if perms:
+        request_permissions(perms)
+
+
 # ---------------------------------------------------------------- GUI
 def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     import pygame
     import modes, band as bandmod, updater as updmod, keybinds as kbmod, matrix as mxmod, robot_ui as rui
     pygame.init()
     pygame.joystick.init()
+    if is_android() and not selftest_frames:
+        try:
+            request_android_permissions()
+        except Exception as e:
+            log("android permissions: %r" % e)
     W, H = 1180, 720
     pygame.display.init()
     import display as dispmod
@@ -1086,9 +1126,17 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             state["status"] = "That display mode didn't work here, so I switched back to Windowed."
     pygame.display.set_caption("%s %s" % (APP, VERSION))
     clock = pygame.time.Clock()
-    F = pygame.font.SysFont("segoeui,arial,dejavusans", 18)
-    FB = pygame.font.SysFont("segoeui,arial,dejavusans", 26, bold=True)
-    FS = pygame.font.SysFont("segoeui,arial,dejavusans", 14)
+    def _font(names, size, bold=False):
+        try:
+            f = pygame.font.SysFont(names, size, bold=bold)
+            if f:
+                return f
+        except Exception:
+            pass
+        return pygame.font.Font(None, size)
+    F = _font("segoeui,arial,dejavusans,roboto,sans", 18)
+    FB = _font("segoeui,arial,dejavusans,roboto,sans", 26, bold=True)
+    FS = _font("segoeui,arial,dejavusans,roboto,sans", 14)
     BG, PANEL, ACC, TXT, DIM = (18, 22, 34), (30, 36, 54), (0, 170, 255), (235, 240, 250), (140, 150, 170)
     interactions = DroidInteractions()
     kb = kbmod.Keybinds(os.path.join(data_dir(), "keybinds.json"))
@@ -1399,7 +1447,7 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     bar(516, y0 + 120, 160, gm.bot_hp / 6, (255, 90, 90), "Training bot")
             button((346, 600, 140, 32), "Restart", lambda: set_tab(tab), col=(0, 200, 140), f=FS)
 
-    PAD_C, PAD_R = (430, 420), 78
+    PAD_C, PAD_R = (430, 420), (100 if is_android() else 78)
     # droid panel columns (canvas coords; the canvas is scaled to every window size/mode):
     # left = drive pad (346-516), middle = expressions + dome row (520-680), right = dial + action buttons (690-830)
     MID_X, MID_W, RIGHT_X, RIGHT_W = 520, 160, 690, 140
@@ -1428,6 +1476,9 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         def open_folder():
             folder = data_dir()
             try:
+                if is_android():
+                    state["status"] = "Saves are in app storage: %s" % folder
+                    return
                 if sys.platform == "win32":
                     os.startfile(folder)
                 elif sys.platform == "darwin":
@@ -1487,8 +1538,12 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
-            elif ev.type == pygame.VIDEORESIZE and dset.display == "Windowed":
+            elif ev.type == pygame.VIDEORESIZE and (dset.display == "Windowed" or is_android()):
                 dset.window_size = [max(480, ev.w), max(300, ev.h)]; dset.save()
+                try:
+                    window = pygame.display.set_mode((ev.w, ev.h), pygame.RESIZABLE)
+                except Exception:
+                    pass
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                 cp = dispmod.to_canvas(ev.pos, window.get_size(), (W, H))
                 clicks.append(cp)
@@ -1502,6 +1557,20 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 j = pygame.joystick.Joystick(ev.device_index); joys[j.get_instance_id()] = j
             elif ev.type == pygame.JOYDEVICEREMOVED:
                 joys.pop(ev.instance_id, None)
+            elif ev.type in (getattr(pygame, "FINGERDOWN", -1), getattr(pygame, "FINGERMOTION", -1), getattr(pygame, "FINGERUP", -1)):
+                # SDL finger coords are 0..1; map onto the letterboxed canvas.
+                # Chromebook trackpads still use mouse events; this is extra for real touch.
+                try:
+                    wp = (ev.x * window.get_width(), ev.y * window.get_height())
+                    cp = dispmod.to_canvas(wp, window.get_size(), (W, H))
+                except Exception:
+                    cp = None
+                if cp is not None and ev.type == getattr(pygame, "FINGERDOWN", -1):
+                    clicks.append(cp)
+                    state["_finger"] = ev.finger_id
+                if ev.type == getattr(pygame, "FINGERUP", -1):
+                    if state.get("_finger") == getattr(ev, "finger_id", None):
+                        state["_finger"] = None
             elif ev.type == pygame.KEYDOWN and state.get("rebind"):
                 act, kind = state["rebind"]; state["rebind"] = None
                 if kind == "key" and ev.key != pygame.K_ESCAPE:
@@ -1620,6 +1689,9 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     and (bots.is_star_wars(b.d.model) or sphero_drive) and pad_c)
         hold_boost_r = (state.get("_hold_rects") or {}).get("boost") or HOLD_BOOST
         hold_rev_r = (state.get("_hold_rects") or {}).get("reverse") or HOLD_REV
+        if is_android():
+            hold_boost_r = hold_boost_r.inflate(8, 16)
+            hold_rev_r = hold_rev_r.inflate(8, 16)
         state["hold_boost"] = bool(on_drive and mdown and hold_boost_r.collidepoint(mp)) or (b is not None and kb.pressed("boost", pygame.key.get_pressed(), pygame.key.key_code))
         state["hold_reverse"] = bool(on_drive and mdown and hold_rev_r.collidepoint(mp)) or (b is not None and kb.pressed("reverse", pygame.key.get_pressed(), pygame.key.key_code))
         if on_drive and mdown and (state.get("pad_drag") or math.hypot(mp[0] - pad_c[0], mp[1] - pad_c[1]) < pad_r):
@@ -1895,7 +1967,12 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 text(s, (346, yy), FS, TXT if now - t0 < 6 else DIM); yy += 18
         else:
             text("No bot connected.", (346, 110), FB, DIM)
-            bt = "1. Turn on Bluetooth in Windows settings." if sys.platform == "win32" else "1. Turn on Bluetooth (install BlueZ; join the bluetooth group — see README)."
+            if sys.platform == "win32":
+                bt = "1. Turn on Bluetooth in Windows settings."
+            elif is_android():
+                bt = "1. Allow Bluetooth (and Location on older Android) when asked, then press SCAN."
+            else:
+                bt = "1. Turn on Bluetooth (install BlueZ; join the bluetooth group — see README)."
             for i, s in enumerate([bt, "2. Wake your droid or Sphero robot (off the charger).",
                                    "3. Keep it close to the PC and press SCAN.", "4. Click it to connect. Up to 4 droids, plus one Sphero robot.",
                                    "", "Tip: + Demo droid tries the Star Wars screens.", "        + Demo robot tries a Sphero robot screen (BOLT, Mini...)."]):
@@ -2162,6 +2239,13 @@ def selftest():
           and um.pick_asset(mixed, platform="linux", kind="appimage")["name"] != um.pick_asset(mixed, platform="windows")["name"]
           and um.pick_asset([{"name": "bot-commander-1.5.1-1-x86_64.pkg.tar.zst"}, {"name": "bot-commander_1.5.1_amd64.deb"}], platform="linux", kind="tarball") is None,
           "updater picks AppImage or tarball on Linux, never the .deb, .pkg or .exe")
+    mixed_apk = mixed + [{"name": "BotCommander-1.6.0.apk"}, {"name": "BotCommander-1.6.0-debug.apk"}]
+    check(um.pick_asset(mixed_apk, platform="android")["name"] == "BotCommander-1.6.0.apk"
+          and um.pick_asset(mixed_apk, platform="windows")["name"] == "BotCommander.exe"
+          and um.pick_asset(mixed_apk, platform="linux", kind="appimage")["name"].endswith(".AppImage")
+          and um.pick_asset([{"name": "BotCommander-1.6.0.apk"}], platform="windows") is None
+          and um.pick_asset([{"name": "BotCommander-1.6.0.apk"}], platform="linux") is None,
+          "updater picks the APK only on Android; desktop ignores it")
     bat = um.write_swap_script("C:\\t\\n.exe", "C:\\My Games\\BotCommander.exe", [1234, 99], "v9.9.9", platform="win32")
     txt = open(bat).read(); os.remove(bat)
     check(data_dir().lower() not in txt.lower() and "PID eq 1234" in txt and "PID eq 99" in txt and "move /y" in txt and "timeout" not in txt
@@ -2379,8 +2463,11 @@ def main():
         msg = ("Sorry, Bot Commander crashed.\n\nThe details were saved to:\n%s\n\n"
                "Your bots' memories are safe. Please send that file so it can be fixed.") % cp
         try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, msg, "Bot Commander", 0x10)
+            if not is_android():
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, msg, "Bot Commander", 0x10)
+            else:
+                print(msg)
         except Exception:
             print(msg)
         sys.exit(1)
