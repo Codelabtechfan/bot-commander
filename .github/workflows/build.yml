@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt "pyinstaller>=6.10"
-      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui --hidden-import compat --hidden-import carpet --collect-all certifi droid_commander.py
+      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui --hidden-import compat --hidden-import carpet --collect-all certifi --hidden-import typing_extensions --collect-all typing_extensions droid_commander.py
       - name: Selftest built exe
         shell: pwsh
         run: |
@@ -57,7 +57,7 @@ jobs:
           --hidden-import keybinds --hidden-import display --hidden-import battery
           --hidden-import bandprobe --hidden-import bots --hidden-import matrix
           --hidden-import robot_ui --hidden-import compat --hidden-import carpet
-          --collect-all certifi
+          --collect-all certifi --hidden-import typing_extensions --collect-all typing_extensions
           droid_commander.py
       - name: Selftest built binary
         run: |
@@ -153,6 +153,12 @@ jobs:
           v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
           ls -lh dist/android
           test -f dist/android/BotCommander-${v}.apk || test -f dist/android/BotCommander-${v}-debug.apk
+      - name: Check APK Python bundle can import bleak
+        run: |
+          v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
+          apk=dist/android/BotCommander-${v}.apk
+          test -f "$apk" || apk=dist/android/BotCommander-${v}-debug.apk
+          python packaging/android/check_apk_imports.py "$apk"
       - uses: actions/upload-artifact@v4
         with:
           name: BotCommander-android

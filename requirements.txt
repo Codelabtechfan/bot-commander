@@ -4,3 +4,4 @@ pygame>=2.5
 numpy
 transforms3d
 certifi
+typing_extensions>=4.7.0
