@@ -1701,6 +1701,12 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     emote_keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8, pygame.K_9, pygame.K_0]
     while running:
         now = time.time(); dt = min(0.1, now - last); last = now
+        if is_android():
+            try:
+                from android_bleak import pump_android_jobs
+                pump_android_jobs()
+            except Exception:
+                pass
         clicks = []
         b = active()
         for ev in pygame.event.get():
@@ -3014,8 +3020,20 @@ def run_scan_test(timeout=8.0):
                 done.set()
 
         threading.Thread(target=worker, name="do_scan", daemon=True).start()
-        if not done.wait(timeout + 30.0):
-            raise TimeoutError("scan() on the GUI worker thread did not finish within %.0fs" % (timeout + 30.0))
+        # The worker posts bleak work back to this (activity) thread, so
+        # pump the queue while we wait or the scan will deadlock.
+        deadline = time.time() + timeout + 30.0
+        while not done.is_set():
+            if is_android():
+                try:
+                    from android_bleak import pump_android_jobs
+                    pump_android_jobs()
+                except Exception:
+                    pass
+            if done.wait(0.05):
+                break
+            if time.time() >= deadline:
+                raise TimeoutError("scan() on the GUI worker thread did not finish within %.0fs" % (timeout + 30.0))
         if not box.get("ok"):
             err_obj = box.get("e")
             tb = box.get("tb") or traceback.format_exc()

@@ -11,6 +11,7 @@ work this way; calling find_toys on the activity thread is not enough.
 """
 from __future__ import annotations
 
+import queue
 import threading
 import traceback
 
@@ -123,6 +124,34 @@ def _set_thread_loader():
         pass
 
 
+
+_jobs = queue.Queue()
+
+
+def pump_android_jobs(max_n=32):
+    """Run pending BLE/JNI jobs on the activity / Python main thread."""
+    if not is_android():
+        return 0
+    if _python_main is not None and threading.current_thread() is not _python_main:
+        return 0
+    n = 0
+    while n < max_n:
+        try:
+            job = _jobs.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            job()
+        except Exception:
+            traceback.print_exc()
+        n += 1
+    return n
+
+
+def _on_main():
+    return _python_main is not None and threading.current_thread() is _python_main
+
+
 def start_app_java_thread(target, name="botcommander-ble"):
     """Start a Java thread that runs the Python target with the app ClassLoader."""
     if not is_android():
@@ -141,13 +170,34 @@ def start_app_java_thread(target, name="botcommander-ble"):
         finally:
             _tls.on_app_java_thread = False
 
-    runnable = _runnable_cls()(body)
-    jt = autoclass_thread()(runnable, name)
-    _live.append((runnable, jt))
-    if len(_live) > 32:
-        del _live[:-16]
-    jt.start()
-    return _JavaThreadWrap(jt)
+    def _start():
+        runnable = _runnable_cls()(body)
+        jt = autoclass_thread()(runnable, name)
+        _live.append((runnable, jt))
+        if len(_live) > 32:
+            del _live[:-16]
+        jt.start()
+        return _JavaThreadWrap(jt)
+
+    if _on_main() or getattr(_tls, "on_app_java_thread", False):
+        return _start()
+    box = {}
+    ev = threading.Event()
+
+    def job():
+        try:
+            box["t"] = _start()
+        except Exception as e:
+            box["e"] = e
+        finally:
+            ev.set()
+
+    _jobs.put(job)
+    if not ev.wait(30):
+        raise TimeoutError("timed out starting app Java thread (main thread not pumping jobs)")
+    if "e" in box:
+        raise box["e"]
+    return box.get("t")
 
 
 def autoclass_thread():
@@ -156,25 +206,23 @@ def autoclass_thread():
 
 
 def run_with_app_classloader(fn):
-    """Run fn where JNI FindClass can see APK classes. No-op off Android."""
+    """Run fn where JNI FindClass can see APK classes.
+
+    jnius FindClass on a native-attached Python thread uses the system
+    ClassLoader, so this hops to the activity thread (job queue) when
+    called from a worker such as the SCAN button's do_scan thread.
+    """
     if not is_android():
         return fn()
     init_android_bleak_jni()
-    if getattr(_tls, "on_app_java_thread", False):
-        _set_thread_loader()
-        return fn()
-    # Already on the activity thread: FindClass works here, but the GUI must
-    # stay responsive, so callers typically hop from a worker. If the caller
-    # is the main thread (startup checks), run inline.
-    if _python_main is not None and threading.current_thread() is _python_main:
+    if getattr(_tls, "on_app_java_thread", False) or _on_main():
         _set_thread_loader()
         return fn()
 
     box = {}
-    done = threading.Event()
+    ev = threading.Event()
 
-    def body():
-        _tls.on_app_java_thread = True
+    def job():
         _set_thread_loader()
         try:
             box["v"] = fn()
@@ -184,16 +232,12 @@ def run_with_app_classloader(fn):
             box["e"] = e
             box["tb"] = traceback.format_exc()
         finally:
-            _tls.on_app_java_thread = False
-            done.set()
+            ev.set()
 
-    runnable = _runnable_cls()(body)
-    jt = autoclass_thread()(runnable, "botcommander-ble-job")
-    _live.append((runnable, jt))
-    jt.start()
-    if not done.wait(120):
-        raise TimeoutError("app-classloader Java thread did not finish")
+    _jobs.put(job)
+    if not ev.wait(120):
+        raise TimeoutError("app ClassLoader job did not finish (is the main thread pumping?)")
     if not box.get("ok"):
-        err = box.get("e") or RuntimeError("app-classloader job failed")
+        err = box.get("e") or RuntimeError("app ClassLoader job failed")
         raise err
     return box.get("v")
