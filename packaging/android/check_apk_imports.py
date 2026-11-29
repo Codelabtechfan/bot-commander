@@ -39,6 +39,20 @@ NATIVE_OR_PROVIDED = (
 
 
 
+def _make_readable(path):
+    """p4a tarballs often unpack dirs as 0o000, which blocks listdir on CI."""
+    for root, dirs, files in os.walk(path, topdown=True):
+        try:
+            os.chmod(root, 0o755)
+        except Exception:
+            pass
+        for name in files:
+            try:
+                os.chmod(os.path.join(root, name), 0o644)
+            except Exception:
+                pass
+
+
 def _extract(apk, dest):
     z = zipfile.ZipFile(apk)
     pybundle = None
@@ -53,6 +67,7 @@ def _extract(apk, dest):
         out.write(src.read())
     with tarfile.open(bundle_path) as t:
         t.extractall(dest)
+    _make_readable(dest)
     site = os.path.join(dest, "_python_bundle", "site-packages")
     stdlib = os.path.join(dest, "_python_bundle", "stdlib.zip")
     modules = os.path.join(dest, "_python_bundle", "modules")
@@ -64,6 +79,7 @@ def _extract(apk, dest):
             out.write(src.read())
         with tarfile.open(priv) as t:
             t.extractall(app)
+        _make_readable(app)
     return site, stdlib, modules, app, pybundle
 
 

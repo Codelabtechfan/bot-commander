@@ -153,16 +153,17 @@ jobs:
           v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
           ls -lh dist/android
           test -f dist/android/BotCommander-${v}.apk || test -f dist/android/BotCommander-${v}-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: BotCommander-android
+          path: dist/android/*.apk
       - name: Check APK Python bundle can import bleak
         run: |
           v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
           apk=dist/android/BotCommander-${v}.apk
           test -f "$apk" || apk=dist/android/BotCommander-${v}-debug.apk
           python packaging/android/check_apk_imports.py "$apk"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: BotCommander-android
-          path: dist/android/*.apk
 
   android-emu:
     name: Install APK on emulator
