@@ -57,7 +57,15 @@ def _patch_file(path):
             txt = re.sub(r"<activity\b", "<activity " + k + '="' + v + '"', txt, count=1)
     if "WindowManagerPreference:FreeformWindowSize" not in txt:
         txt = txt.replace("</application>", META + "    </application>", 1)
+    # buildozer's extra_manifest_application_arguments can leave \ " in the file
+    txt = txt.replace('\\"', '"').replace('\"', '"')
     if txt != orig:
+        try:
+            import xml.etree.ElementTree as ET
+            ET.fromstring(txt)
+        except Exception as e:
+            print("p4a_hook: refusing to write invalid XML to", path, ":", e)
+            return False
         open(path, "w", encoding="utf-8").write(txt)
         return True
     return False
@@ -73,7 +81,11 @@ def _find_manifests(root):
                 path = os.path.join(dirpath, n)
                 low = path.replace("\\", "/").lower()
                 # skip third-party / test manifests inside SDL and image libs
-                if any(s in low for s in ("/androidtest/", "/external/", "/libavif/", "/src/androidtest")):
+                if any(s in low for s in (
+                    "/androidtest/", "/external/", "/libavif/", "/src/androidtest",
+                    "/build/intermediates/", "/packaged_manifests/", "/merged_manifest",
+                    "/merged_manifests/",
+                )):
                     continue
                 found.append(path)
     return found
