@@ -6,7 +6,9 @@ Unzips the APK, extracts libpybundle.so (a tarball) and assets/private.tar,
 then checks that required pure-Python packages are present and that
 importing them would not raise ModuleNotFoundError. Native Android
 extensions (numpy, pygame, jnius) are only checked for presence — they
-cannot be loaded on the CI host.
+cannot be loaded on the CI host. Also dumps classes.dex and fails if
+bleak's p4android Java helpers (PythonScanCallback,
+PythonBluetoothGattCallback) are not in the APK.
 """
 from __future__ import annotations
 
@@ -99,6 +101,89 @@ def _exists(roots, name):
     return False
 
 
+REQUIRED_DEX = (
+    "com/github/hbldh/bleak/PythonScanCallback",
+    "com/github/hbldh/bleak/PythonBluetoothGattCallback",
+)
+
+
+def check_dex(apk):
+    """Fail if bleak's Java callback classes are missing from classes.dex."""
+    z = zipfile.ZipFile(apk)
+    dex_names = sorted(n for n in z.namelist() if n.endswith(".dex"))
+    if not dex_names:
+        print("FAIL APK has no classes.dex")
+        return False
+    blob = b"".join(z.read(n) for n in dex_names)
+    print("dex files:", ", ".join("%s (%d bytes)" % (n, z.getinfo(n).file_size) for n in dex_names))
+    # Prefer dexdump / baksmali when the Android SDK is on the machine.
+    dumped = _dexdump_classes(apk)
+    if dumped:
+        print("dexdump classes matching hbldh/bleak:")
+        for line in dumped:
+            print(" ", line)
+    ok = True
+    for cls in REQUIRED_DEX:
+        found = cls.encode("ascii") in blob or cls.replace("/", ".").encode("ascii") in blob
+        if dumped:
+            dotted = cls.replace("/", ".")
+            found = found or any(dotted in line or cls in line for line in dumped)
+        print("dex %s: %s" % (cls.replace("/", "."), "OK" if found else "MISSING"))
+        if not found:
+            ok = False
+    if not ok:
+        print("FAIL bleak p4android Java helpers are not in classes.dex")
+    else:
+        print("OK classes.dex contains PythonScanCallback and PythonBluetoothGattCallback")
+    return ok
+
+
+def _dexdump_classes(apk):
+    """Return lines from dexdump/apkanalyzer if a tool is available; else []."""
+    import shutil, subprocess, tempfile
+    lines = []
+    dexdump = shutil.which("dexdump")
+    if not dexdump:
+        sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ""
+        candidates = []
+        if sdk:
+            import glob
+            candidates.extend(sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "dexdump"))))
+        home = os.path.expanduser("~/.buildozer/android/platform/android-sdk")
+        import glob
+        candidates.extend(sorted(glob.glob(os.path.join(home, "build-tools", "*", "dexdump"))))
+        if candidates:
+            dexdump = candidates[-1]
+    if dexdump:
+        try:
+            with tempfile.TemporaryDirectory(prefix="dexdump-") as tmp:
+                z = zipfile.ZipFile(apk)
+                for n in z.namelist():
+                    if not n.endswith(".dex"):
+                        continue
+                    path = os.path.join(tmp, os.path.basename(n))
+                    open(path, "wb").write(z.read(n))
+                    out = subprocess.run(
+                        [dexdump, "-n", path],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    text = (out.stdout or "") + (out.stderr or "")
+                    if not text.strip():
+                        out = subprocess.run(
+                            [dexdump, path],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        text = (out.stdout or "") + (out.stderr or "")
+                    for line in text.splitlines():
+                        if "hbldh" in line or "PythonScanCallback" in line or "PythonBluetoothGattCallback" in line:
+                            lines.append(line.strip())
+            if lines:
+                print("used dexdump:", dexdump)
+        except Exception as e:
+            print("dexdump failed:", e)
+    return lines
+
+
 def main(argv):
     if len(argv) < 2:
         print("usage: check_apk_imports.py BotCommander-x.y.z.apk", file=sys.stderr)
@@ -151,9 +236,12 @@ def main(argv):
 
         if failed:
             print("FAIL APK Python bundle is missing:", ", ".join(sorted(set(failed))))
-            return 1
-        print("OK APK bundle has typing_extensions, bleak, spherov2, certifi, transforms3d")
-        return 0
+        else:
+            print("OK APK bundle has typing_extensions, bleak, spherov2, certifi, transforms3d")
+    dex_ok = check_dex(apk)
+    if failed or not dex_ok:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

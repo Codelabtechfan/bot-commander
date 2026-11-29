@@ -127,13 +127,90 @@ def _patch_all(ctx, when):
             print("p4a_hook: failed (%s)" % when, path, e)
 
 
+
+def _bleak_java_src():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "bleak-java")
+
+
+BLEAK_JAVA_REL = os.path.join("com", "github", "hbldh", "bleak")
+BLEAK_JAVA_FILES = ("PythonScanCallback.java", "PythonBluetoothGattCallback.java")
+
+
+def _inject_bleak_java(ctx, when):
+    """Copy bleak's p4android Java helpers into every Java source tree we can
+    find, so they are compiled into classes.dex even if --add-source is dropped.
+    """
+    src_root = os.path.join(_bleak_java_src(), BLEAK_JAVA_REL)
+    if not os.path.isdir(src_root):
+        print("p4a_hook: bleak java helpers missing at", src_root)
+        return
+    dest_roots = []
+    for attr in ("javaclass_dir", "dist_dir", "build_dir"):
+        v = getattr(ctx, attr, None) if ctx is not None else None
+        if v:
+            dest_roots.append(v)
+    dest_roots.extend((
+        os.getcwd(),
+        os.path.join(os.getcwd(), "src", "main", "java"),
+        os.path.join(os.getcwd(), "src", "main"),
+    ))
+    dist = getattr(ctx, "dist_dir", None) if ctx is not None else None
+    if dist:
+        dest_roots.append(os.path.join(dist, "src", "main", "java"))
+        dest_roots.append(os.path.join(dist, "src", "main"))
+        dest_roots.append(getattr(ctx, "javaclass_dir", None))
+    # Search for existing src/main/java trees
+    for root in list(dest_roots):
+        if root and os.path.isdir(root):
+            for dirpath, dirnames, _ in os.walk(root):
+                if dirpath.replace("\\", "/").endswith("/src/main/java"):
+                    dest_roots.append(dirpath)
+    copied = []
+    seen = set()
+    for root in dest_roots:
+        if not root:
+            continue
+        # If this is already a .../java dir, use it; if it contains src/main, prefer that.
+        candidates = [root]
+        for c in (
+            os.path.join(root, "src", "main", "java"),
+            os.path.join(root, "java"),
+        ):
+            candidates.append(c)
+        for base in candidates:
+            # Only write into a tree that already looks like a java src root, or javaclass_dir
+            looks_java = (
+                base.replace("\\", "/").endswith("/java")
+                or (ctx is not None and base == getattr(ctx, "javaclass_dir", None))
+            )
+            if not looks_java:
+                continue
+            dest = os.path.join(base, BLEAK_JAVA_REL)
+            key = os.path.abspath(dest)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                os.makedirs(dest, exist_ok=True)
+                import shutil
+                for name in BLEAK_JAVA_FILES:
+                    shutil.copy2(os.path.join(src_root, name), os.path.join(dest, name))
+                copied.append(dest)
+            except Exception as e:
+                print("p4a_hook: java copy failed (%s)" % when, dest, e)
+    print("p4a_hook: bleak java helpers copied (%s) to" % when, copied or "(no dest found)")
+
+
 def before_apk_build(ctx):
+    _inject_bleak_java(ctx, "before_apk_build")
     _patch_all(ctx, "before_apk_build")
 
 
 def after_apk_build(ctx):
+    _inject_bleak_java(ctx, "after_apk_build")
     _patch_all(ctx, "after_apk_build")
 
 
 def before_apk_assemble(ctx):
+    _inject_bleak_java(ctx, "before_apk_assemble")
     _patch_all(ctx, "before_apk_assemble")

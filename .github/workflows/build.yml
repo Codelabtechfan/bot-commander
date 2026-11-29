@@ -20,6 +20,14 @@ jobs:
           Get-Content selftest_result.txt
           $v = (Select-String -Path droid_commander.py -Pattern '^VERSION = "(.*)"').Matches[0].Groups[1].Value
           if ((Get-Content selftest_result.txt) -ne "OK $v") { Write-Error "expected OK $v"; exit 1 }
+      - name: Scan-path smoke test
+        shell: pwsh
+        run: |
+          $env:SDL_VIDEODRIVER="dummy"; $env:SDL_AUDIODRIVER="dummy"
+          $p = Start-Process dist\BotCommander.exe -ArgumentList "--scan-test" -Wait -PassThru
+          if (Test-Path scan_test_log.txt) { Get-Content scan_test_log.txt }
+          if (Test-Path scan_test_result.txt) { Get-Content scan_test_result.txt }
+          if (-not (Test-Path scan_test_result.txt) -or -not ((Get-Content scan_test_result.txt) -match '^OK ')) { Write-Error "scan-test failed"; exit 1 }
       - uses: actions/upload-artifact@v4
         with: {name: BotCommander-windows, path: dist/BotCommander.exe}
       - name: Test update swap helper on real Windows
@@ -68,6 +76,14 @@ jobs:
           cat selftest_result.txt
           v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
           test "$(cat selftest_result.txt)" = "OK $v"
+      - name: Scan-path smoke test
+        run: |
+          export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
+          ./dist/BotCommander --scan-test
+          test -f scan_test_log.txt && cat scan_test_log.txt || true
+          test -f scan_test_result.txt
+          cat scan_test_result.txt
+          grep -q '^OK ' scan_test_result.txt
       - name: Build .deb, Arch package, AppImage and tarball
         run: bash packaging/linux/package.sh dist/BotCommander
       - name: Test Linux update swap helper
@@ -166,12 +182,10 @@ jobs:
           python packaging/android/check_apk_imports.py "$apk"
 
   android-emu:
-    name: Install APK on emulator
+    name: Emulator SCAN test
     needs: android
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    # KVM is not always available; don't fail the whole Build if the emulator cannot start.
-    continue-on-error: true
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -181,22 +195,25 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4ci.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
-      - name: Install and launch APK
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
+      - name: Install APK and run SCAN test
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 29
           arch: x86_64
           profile: pixel
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          force-avd-creation: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot-save
           disable-animations: true
-          script: |
-            set -e
-            APK=$(ls dist/android/BotCommander-*.apk | grep -v debug | head -n1)
-            test -n "$APK" || APK=$(ls dist/android/*.apk | head -n1)
-            echo "Installing $APK"
-            adb install -r "$APK"
-            adb shell am start -n org.codelabtechfan.botcommander/org.kivy.android.PythonActivity
-            sleep 12
-            adb shell pidof org.codelabtechfan.botcommander
-            adb logcat -d -t 80 'python:I' 'PythonActivity:I' '*:E' || true
+          script: bash packaging/android/emu_scan_test.sh
+      - name: Upload emulator SCAN log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-scan-log
+          path: |
+            emu_scan_logcat.txt
+            emu_scan_result.txt
+          if-no-files-found: warn

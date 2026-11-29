@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -2389,6 +2389,9 @@ def selftest():
         from spherov2.sphero_edu import SpheroEduAPI, EventType  # noqa
         import bots, matrix as mxmod, robot_ui as rui  # noqa
         check(True, "imports bleak + spherov2 + bots/matrix")
+        from spherov2 import scanner as _sc
+        from spherov2.adapter.bleak_adapter import BleakAdapter as _BA  # noqa: F401
+        check(callable(getattr(_sc, "find_toys", None)), "scan path: scanner.find_toys importable")
         for cls, model in ((BB9E, "BB9E"), (R2D2, "R2D2"), (R2Q5, "R2Q5")):
             missing = [n for _, n in emote_table(model) if not hasattr(cls.Animations, n)]
             check(not missing, "animation names valid for %s %s" % (model, missing or ""))
@@ -2793,6 +2796,157 @@ def selftest():
     return 0 if ok else 1
 
 
+
+# ---------------------------------------------------------------- scan test (CI / --scan-test)
+def _intent_wants_scan_test():
+    """True if the Android launch intent asked for a scan test."""
+    if not is_android():
+        return False
+    try:
+        from jnius import autoclass
+        activity = autoclass("org.kivy.android.PythonActivity").mActivity
+        if activity is None:
+            return False
+        intent = activity.getIntent()
+        if intent is None:
+            return False
+        extras = intent.getExtras()
+        if extras is None:
+            return False
+        for key in ("scan_test", "SCAN_TEST", "args", "ARGV"):
+            if not extras.containsKey(key):
+                continue
+            try:
+                val = extras.getString(key)
+            except Exception:
+                val = None
+            if val is None:
+                try:
+                    val = str(extras.get(key))
+                except Exception:
+                    val = ""
+            val = (val or "").strip()
+            if val and val.lower() not in ("0", "false", "no"):
+                if val.lower() in ("1", "true", "yes") or "--scan-test" in val:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def wants_scan_test():
+    if any(a in ("--scan-test", "--scantest") for a in sys.argv[1:]):
+        return True
+    if os.environ.get("BOTCOMMANDER_SCAN_TEST"):
+        return True
+    return _intent_wants_scan_test()
+
+
+def _scan_test_emit(msg):
+    """Print, log, and (on Android) write to logcat so CI can read the result."""
+    print(msg)
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        log(msg)
+    except Exception:
+        pass
+    if is_android():
+        try:
+            from jnius import autoclass
+            autoclass("android.util.Log").i("BotCommander", msg)
+        except Exception:
+            pass
+
+
+def _scan_test_is_fatal(text):
+    """True if the error is a missing module or bleak Java helper, not a missing adapter."""
+    t = text or ""
+    if any(s in t for s in (
+        "ClassNotFoundException", "NoClassDefFoundError", "ModuleNotFoundError",
+        "No module named",
+    )):
+        return True
+    if "ImportError" in t and "No module named" in t:
+        return True
+    if "JVM exception" in t and any(s in t for s in (
+        "PythonScanCallback", "PythonBluetoothGattCallback", "hbldh.bleak", "ClassNotFound",
+    )):
+        return True
+    return False
+
+
+def _scan_test_is_ble_env(text):
+    """True if the error is an acceptable 'no adapter / BT off / permission' result."""
+    low = (text or "").lower()
+    keys = (
+        "bluetooth", "adapter", "not available", "powered off", "turned off",
+        "feature_unsupported", "feature unsupported", "internal_error",
+        "permission", "location", "not enabled", "bt off", "no bluetooth",
+        "ble is not", "unsupported", "status=4", "scan_failed",
+        "nonetype", "nullpointer", "not turned",
+    )
+    return any(k in low for k in keys)
+
+
+def run_scan_test(timeout=8.0):
+    """Exercise the same import and scan path as the SCAN button.
+
+    Returns (ok, message). ok is True if the path ran without a missing-module
+    or missing-Java-class error. An emulator with no BLE adapter may report
+    'Bluetooth unavailable/off' — that is acceptable.
+    """
+    lines = []
+    try:
+        import bleak
+        lines.append("imported bleak %s" % getattr(bleak, "__version__", "?"))
+        from spherov2 import scanner
+        lines.append("imported spherov2.scanner")
+        from spherov2.adapter.bleak_adapter import BleakAdapter  # noqa: F401
+        lines.append("imported spherov2.adapter.bleak_adapter")
+        if is_android():
+            try:
+                request_android_permissions()
+            except Exception as e:
+                lines.append("permissions: %r" % e)
+            from bleak.backends.p4android import defs as _defs
+            lines.append("p4android PythonScanCallback=%s" % _defs.PythonScanCallback)
+            lines.append("p4android PythonBluetoothGattCallback=%s" % _defs.PythonBluetoothGattCallback)
+        toys = scanner.find_toys(timeout=timeout, toy_types=bots.toy_classes())
+        names = []
+        for t_ in toys or []:
+            names.append("%s/%s" % (getattr(t_, "name", "?"), type(t_).__name__))
+        lines.append("scan ok: found %d toy(s)%s" % (len(names), (": " + ", ".join(names) if names else "")))
+        return True, "SCAN_TEST OK\n" + "\n".join(lines)
+    except Exception as e:
+        tb = traceback.format_exc()
+        text = "%s: %s" % (type(e).__name__, e)
+        lines.append(text)
+        if _scan_test_is_fatal(text + "\n" + tb):
+            return False, "SCAN_TEST FAIL %s\n%s\n%s" % (text, "\n".join(lines), tb)
+        if _scan_test_is_ble_env(text + "\n" + tb):
+            return True, "SCAN_TEST OK (no BLE / expected): %s\n%s" % (text, "\n".join(lines))
+        return False, "SCAN_TEST FAIL unexpected: %s\n%s\n%s" % (text, "\n".join(lines), tb)
+
+
+def _write_scan_test_files(ok, message):
+    try:
+        path = os.path.join(data_dir(), "scan_test.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(("OK" if ok else "FAIL") + "\n" + message + "\n")
+    except Exception:
+        path = None
+    if getattr(sys, "frozen", False) and not is_android():
+        try:
+            with open(os.path.join(os.getcwd(), "scan_test_result.txt"), "w", encoding="utf-8") as f:
+                f.write(("OK" if ok else "FAIL") + " " + VERSION)
+        except Exception:
+            pass
+    return path
+
+
 def main():
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w")
@@ -2808,6 +2962,16 @@ def main():
             with open(os.path.join(os.getcwd(), "selftest_result.txt"), "w") as f:
                 f.write(("OK" if code == 0 else "FAILED") + " " + VERSION)
         sys.exit(code)
+    if wants_scan_test():
+        if getattr(sys, "frozen", False) and not is_android():
+            sys.stdout = sys.stderr = open(os.path.join(os.getcwd(), "scan_test_log.txt"), "w", buffering=1)
+        _scan_test_emit("==== Bot Commander %s scan-test start ====" % VERSION)
+        ok, message = run_scan_test()
+        for line in message.splitlines():
+            _scan_test_emit(line)
+        _write_scan_test_files(ok, message)
+        _scan_test_emit("SCAN_TEST RESULT: %s" % ("OK" if ok else "FAIL"))
+        sys.exit(0 if ok else 1)
     try:
         import faulthandler
         global _crash_fh

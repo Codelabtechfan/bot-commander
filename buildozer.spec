@@ -38,6 +38,8 @@ android.meta_data = WindowManagerPreference:FreeformWindowSize=tablet,WindowMana
 android.allow_backup = True
 p4a.bootstrap = sdl2
 p4a.hook = packaging/android/p4a_hook.py
+# Compile bleak's p4android Java helpers (PythonScanCallback etc.) into classes.dex.
+android.add_src = packaging/android/bleak-java
 p4a.local_recipes = packaging/android/p4a-recipes
 # Stick to a p4a release that ships CPython 3.11, not 3.14 (Cython/pygame fail on 3.14).
 p4a.branch = v2024.01.21
