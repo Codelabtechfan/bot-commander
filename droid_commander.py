@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -97,6 +97,169 @@ def log(msg):
             _alog.i("BotCommander", str(msg)[:4000])
         except Exception:
             pass
+
+
+_crash_fh = None
+_crash_handlers_installed = False
+
+
+def crash_note_path():
+    return os.path.join(data_dir(), "crash_note.txt")
+
+
+def write_crash_dump(text):
+    """Append a crash dump to crash.txt and fsync so it survives a SIGABRT/kill."""
+    global _crash_fh
+    payload = ("\n==== %s v%s ====\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, text)).encode("utf-8", "replace")
+    try:
+        path = os.path.join(data_dir(), "crash.txt")
+        if _crash_fh is None:
+            _crash_fh = open(path, "ab", buffering=0)
+        _crash_fh.write(payload)
+        _crash_fh.flush()
+        os.fsync(_crash_fh.fileno())
+    except Exception:
+        try:
+            path = os.path.join(data_dir(), "crash.txt")
+            with open(path, "ab", buffering=0) as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            pass
+    try:
+        log(text if isinstance(text, str) else payload.decode("utf-8", "replace"))
+    except Exception:
+        pass
+
+
+def breadcrumb(step):
+    """Fsync a one-line note before a risky step so the next launch can show where we died."""
+    msg = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), step)
+    try:
+        log("[crumb] " + str(step))
+    except Exception:
+        pass
+    try:
+        path = crash_note_path()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(msg + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:
+        pass
+
+
+def _is_clean_crumb(text):
+    last = (text or "").strip().splitlines()[-1].lower() if (text or "").strip() else ""
+    return last.endswith(" idle") or last.endswith("clean exit") or last.endswith(" clean")
+
+
+def take_pending_crash_report():
+    """If the last session died mid-step, return a short UI message and mark it shown."""
+    parts = []
+    crumb = ""
+    try:
+        path = crash_note_path()
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                crumb = f.read().strip()
+    except Exception:
+        pass
+    dirty = bool(crumb) and not _is_clean_crumb(crumb)
+
+    crash_tail = ""
+    try:
+        cp = os.path.join(data_dir(), "crash.txt")
+        marker = os.path.join(data_dir(), "crash_shown_bytes")
+        size = os.path.getsize(cp) if os.path.exists(cp) else 0
+        shown = 0
+        if os.path.exists(marker):
+            try:
+                shown = int(open(marker, encoding="utf-8").read().strip() or "0")
+            except Exception:
+                shown = 0
+        if size > shown:
+            with open(cp, "rb") as f:
+                if size > 4000:
+                    f.seek(-4000, os.SEEK_END)
+                crash_tail = f.read().decode("utf-8", "replace").strip()
+            try:
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write(str(size))
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if dirty:
+        parts.append("The app closed last time while: %s" % crumb)
+        log("PENDING CRASH NOTE: %s" % crumb)
+    if crash_tail:
+        log("PENDING CRASH DUMP:\n%s" % crash_tail)
+        if not dirty:
+            parts.append("The app recorded a crash last time. Open Debug log for details.")
+        else:
+            excerpt = " ".join(crash_tail.split())
+            if len(excerpt) > 220:
+                excerpt = excerpt[-220:]
+            if excerpt:
+                parts.append(excerpt)
+    if dirty:
+        try:
+            breadcrumb("idle")
+        except Exception:
+            pass
+    return " ".join(parts) if parts else None
+
+
+def install_crash_handlers():
+    """faulthandler + Python hooks, writing fsync'd crash.txt / crash_note.txt."""
+    global _crash_fh, _crash_handlers_installed
+    if _crash_handlers_installed:
+        return
+    try:
+        import faulthandler
+        path = os.path.join(data_dir(), "crash.txt")
+        if _crash_fh is None:
+            _crash_fh = open(path, "ab", buffering=0)
+        faulthandler.enable(_crash_fh, all_threads=True)
+    except Exception as e:
+        try:
+            log("faulthandler: %r" % e)
+        except Exception:
+            pass
+
+    def _hook(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            breadcrumb("uncaught %s: %s" % (getattr(exc_type, "__name__", exc_type), exc))
+            write_crash_dump("PYTHON UNCAUGHT\n" + text)
+        except Exception:
+            pass
+        try:
+            sys.__excepthook__(exc_type, exc, tb)
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+
+    def _thread_hook(args):
+        text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        name = getattr(args.thread, "name", args.thread)
+        try:
+            breadcrumb("thread uncaught %s: %s" % (getattr(args.exc_type, "__name__", args.exc_type), args.exc_value))
+            write_crash_dump("PYTHON THREAD (%s)\n%s" % (name, text))
+        except Exception:
+            pass
+
+    try:
+        threading.excepthook = _thread_hook
+    except Exception:
+        pass
+    _crash_handlers_installed = True
 
 
 # ---------------------------------------------------------------- personality
@@ -296,27 +459,38 @@ class FreshBleakAdapter:
         import asyncio, bleak
         self._loop = asyncio.new_event_loop()
         self._lock = threading.Lock()
-        try:
-            from android_bleak import start_app_java_thread
-            self._thread = start_app_java_thread(self._loop.run_forever, "bleak-loop")
-        except Exception:
-            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        breadcrumb("connect: adapter init %s" % address)
+        started = False
+        if is_android():
+            try:
+                from android_bleak import start_app_java_thread
+                self._thread = start_app_java_thread(self._loop.run_forever, "bleak-loop")
+                started = True
+                log("[ble] asyncio loop on app Java thread")
+            except Exception as e:
+                log("[ble] Java loop thread failed, Python thread fallback (JNI still hopped): %r" % e)
+        if not started:
+            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="bleak-loop")
             self._thread.start()
+        breadcrumb("connect: constructing BleakClient %s" % address)
         try:
             self._dev = bleak.BleakClient(address, timeout=10.0, winrt={"use_cached_services": False})
         except TypeError:
             self._dev = bleak.BleakClient(address, timeout=10.0)
+        breadcrumb("connect: BleakClient.connect() %s" % address)
         try:
             self._exec(self._dev.connect(), 25)
             time.sleep(0.8)  # let Windows finish service discovery
             svcs = self._dev.services
             uuids = {c.uuid.lower() for sv in svcs for c in sv.characteristics}
             log("[ble] %s connected, %d characteristics discovered" % (address, len(uuids)))
+            breadcrumb("connect: services discovered %s (%d chars)" % (address, len(uuids)))
             need = {"00020005-574f-4f20-5370-6865726f2121", "00010002-574f-4f20-5370-6865726f2121"}
             missing = [u for u in need if u not in uuids]
             if missing and len(uuids) < 4:
                 raise RuntimeError("BLE services not fully discovered (stale Windows cache); missing %s" % missing)
         except BaseException:
+            breadcrumb("connect: BleakClient.connect failed %s" % address)
             self.close(True)
             raise
 
@@ -498,7 +672,9 @@ class RealDroid:
             from spherov2.sphero_edu import SpheroEduAPI, EventType
             from spherov2.types import Color
             log("[%s] connecting: model=%s address=%s (wake + start-up state via SpheroEduAPI)" % (self.name, self.model, getattr(self.toy, "address", "?")))
+            breadcrumb("connect: SpheroEduAPI enter %s" % self.name)
             with SpheroEduAPI(self.toy) as api:
+                breadcrumb("connect: SpheroEduAPI connected %s" % self.name)
                 log("[%s] connected + woken (toy class %s.%s)" % (self.name, type(self.toy).__module__, type(self.toy).__name__))
                 self._wake_up()
                 self._read_info()
@@ -529,6 +705,7 @@ class RealDroid:
                 self._safe(lambda: api.set_main_led(Color(0, 120, 255)))
                 self.connected = True
                 self._ready.set()
+                breadcrumb("idle")
                 last_batt = 0
                 while not self._stop.is_set():
                     try:
@@ -554,6 +731,7 @@ class RealDroid:
                 self._safe(lambda: api.stop_roll())
         except Exception as e:
             self.error = str(e) or type(e).__name__
+            breadcrumb("connect: droid thread error %s: %s" % (self.name, self.error))
             log("droid thread error: " + traceback.format_exc())
         finally:
             self.connected = False
@@ -1177,6 +1355,10 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     import modes, band as bandmod, updater as updmod, keybinds as kbmod, matrix as mxmod, robot_ui as rui
     pygame.init()
     pygame.joystick.init()
+    try:
+        install_crash_handlers()
+    except Exception:
+        pass
     if is_android() and not selftest_frames:
         try:
             from android_bleak import init_android_bleak_jni
@@ -1280,6 +1462,15 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     state = {"found": [], "scanning": False, "status": "Press SCAN to look for droids and robots", "brains": [],
              "active": 0, "connecting": 0, "upd_msg": upd_msg, "max": 160, "heading": {}, "busy_addrs": set(),
              "show_sensors": False, "mx": {}}
+    if not selftest_frames:
+        try:
+            note = take_pending_crash_report()
+            if note:
+                state["status"] = note
+                state["crash_note"] = note
+                log("showing last-session crash note in UI")
+        except Exception as e:
+            log("crash note: %r" % e)
     joys = {}      # instance_id -> joystick
     joy_map = {}   # instance_id -> brain index offset (which droid this pad drives)
 
@@ -1316,18 +1507,29 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             def st(msg):
                 state["status"] = msg
             try:
-                ok = droid.connect(status=st)  # each droid gets its own BLE worker thread
-            except TypeError:
-                ok = droid.connect()  # demo droid
-            if ok:
-                b = Brain(droid); b.greet(); b.key = key
-                brains().append(b); state["active"] = len(brains()) - 1
-                state["status"] = "Connected to %s (%s). %d bot(s) online." % (droid.name, PRETTY.get(droid.model, droid.model), len(brains()))
-            else:
+                breadcrumb("connect: tap %s (%s)" % (droid.name, getattr(droid, "model", "?")))
+                try:
+                    ok = droid.connect(status=st)  # each droid gets its own BLE worker thread
+                except TypeError:
+                    ok = droid.connect()  # demo droid
+                if ok:
+                    breadcrumb("connect: wrapping Brain %s" % droid.name)
+                    b = Brain(droid); b.greet(); b.key = key
+                    brains().append(b); state["active"] = len(brains()) - 1
+                    state["status"] = "Connected to %s (%s). %d bot(s) online." % (droid.name, PRETTY.get(droid.model, droid.model), len(brains()))
+                    breadcrumb("idle")
+                else:
+                    state["busy_addrs"].discard(key)
+                    state["status"] = "Could not connect to %s. Turn it off and on, then reconnect (SCAN again). Also close the Sphero phone app and move closer. (%s)" % (droid.name, (getattr(droid, "error", None) or "timed out")[:80])
+                    log("connect gave up: %s" % droid.name)
+                    breadcrumb("idle")
+            except Exception as e:
+                log("connect worker: " + traceback.format_exc())
                 state["busy_addrs"].discard(key)
-                state["status"] = "Could not connect to %s. Turn it off and on, then reconnect (SCAN again). Also close the Sphero phone app and move closer. (%s)" % (droid.name, (getattr(droid, "error", None) or "timed out")[:40])
-                log("connect gave up: %s" % droid.name)
-            state["connecting"] -= 1
+                state["status"] = "Connect failed: %s" % e
+                breadcrumb("connect worker exception: %s: %s" % (type(e).__name__, e))
+            finally:
+                state["connecting"] -= 1
         threading.Thread(target=w, daemon=True).start()
 
     def ask_sleep(b):
@@ -1605,6 +1807,8 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
 
     def draw_log():
         text("Debug log", (346, 104), FB, ACC)
+        if state.get("crash_note"):
+            text(state["crash_note"][:110], (520, 70), FS, (255, 120, 120))
         lp = os.path.join(data_dir(), "log.txt")
         text("File: " + lp, (346, 138), FS, DIM)
         def open_folder():
@@ -1669,7 +1873,7 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         y = view.y + 4 - scroll
         for ln in lines:
             if y + lh >= view.y and y <= view.bottom:
-                col = (255, 120, 120) if ("FAIL" in ln or "error" in ln.lower() or "CRASH" in ln) else TXT
+                col = (255, 120, 120) if ("FAIL" in ln or "error" in ln.lower() or "CRASH" in ln or "crumb" in ln.lower() or "JAVA CRASH" in ln) else TXT
                 screen.blit(FS.render(ln[:120], True, col), (view.x + 6, y))
             y += lh
         screen.set_clip(None)
@@ -3083,6 +3287,13 @@ def main():
         sys.stdout = open(os.devnull, "w")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w")
+    try:
+        install_crash_handlers()
+    except Exception as e:
+        try:
+            log("install_crash_handlers: %r" % e)
+        except Exception:
+            pass
     if is_android():
         try:
             from android_bleak import init_android_bleak_jni
@@ -3110,10 +3321,7 @@ def main():
         _scan_test_emit("SCAN_TEST RESULT: %s" % ("OK" if ok else "FAIL"))
         sys.exit(0 if ok else 1)
     try:
-        import faulthandler
-        global _crash_fh
-        _crash_fh = open(os.path.join(data_dir(), "crash.txt"), "a")
-        faulthandler.enable(_crash_fh)
+        install_crash_handlers()
     except Exception:
         pass
     log("==== Bot Commander %s start (python %s, %s) ====" % (VERSION, sys.version.split()[0], sys.platform))
@@ -3126,15 +3334,13 @@ def main():
         log("ssl setup: %r" % e)
     try:
         run_gui(demo="--demo" in sys.argv)
+        breadcrumb("clean exit")
     except Exception:
         tb = traceback.format_exc()
         log("CRASH: " + tb)
+        breadcrumb("gui crash: %s" % tb.strip().splitlines()[-1][:200])
+        write_crash_dump("PYTHON GUI\n" + tb)
         cp = os.path.join(data_dir(), "crash.txt")
-        try:
-            with open(cp, "a", encoding="utf-8") as f:
-                f.write("\n==== %s v%s ====\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, tb))
-        except Exception:
-            pass
         msg = ("Sorry, Bot Commander crashed.\n\nThe details were saved to:\n%s\n\n"
                "Your bots' memories are safe. Please send that file so it can be fixed.") % cp
         try:

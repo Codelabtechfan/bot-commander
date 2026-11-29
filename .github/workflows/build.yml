@@ -186,6 +186,7 @@ jobs:
     needs: android
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

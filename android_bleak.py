@@ -8,6 +8,14 @@ A Java Thread that enters Python through org.jnius.NativeInvocationHandler
 (loaded by the app ClassLoader) makes FindClass use the app loader, so the
 same classes resolve. The GUI SCAN button and connect paths must run bleak
 work this way; calling find_toys on the activity thread is not enough.
+
+GATT callbacks are also dangerous: Android often delivers them on a looper
+thread (sometimes the activity/SDL thread). An exception escaping a
+Java->Python callback is a JNI abort — the screen flashes white and the
+process dies, with no Python traceback. All JNI dispatch for connect /
+notify / write / read is posted to a dedicated HandlerThread (has a Looper
+and the app ClassLoader), and every Java->Python callback is wrapped so
+exceptions cannot reach JNI.
 """
 from __future__ import annotations
 
@@ -31,6 +39,10 @@ _python_main = None
 _app_classloader = None
 _FnRunnable = None
 _live = []  # prevent Java Runnable / Thread from being GC'd mid-run
+_handler = None  # android.os.Handler on the BLE HandlerThread
+_handler_thread = None
+_java_crash_handler = None
+_patched_bleak = False
 
 
 class _JavaThreadWrap:
@@ -65,6 +77,14 @@ def _log(msg):
             pass
 
 
+def _crumb(step):
+    try:
+        from droid_commander import breadcrumb
+        breadcrumb(step)
+    except Exception:
+        _log("[crumb] " + str(step))
+
+
 def _runnable_cls():
     global _FnRunnable
     if _FnRunnable is not None:
@@ -82,7 +102,10 @@ def _runnable_cls():
 
         @java_method("()V")
         def run(self):
-            self._cb()
+            try:
+                self._cb()
+            except Exception:
+                _log("FnRunnable: " + traceback.format_exc())
 
     _FnRunnable = FnRunnable
     return _FnRunnable
@@ -107,8 +130,18 @@ def init_android_bleak_jni():
         for name in _BLEAK_JAVA:
             cls = autoclass(name)
             _log("preload %s -> %s" % (name, cls))
-        # Importing defs runs the same autoclass names bleak will use later.
+        # Importing defs + client on this thread resolves PythonJavaClass
+        # interfaces with the app ClassLoader before any worker does it.
         from bleak.backends.p4android import defs as _defs  # noqa: F401
+        try:
+            from bleak.backends.p4android import client as _client  # noqa: F401
+            from bleak.backends.p4android import scanner as _scanner  # noqa: F401
+            from bleak.backends.p4android import utils as _utils  # noqa: F401
+        except Exception as e:
+            _log("p4android client import during JNI init: %r" % e)
+        _start_ble_handler_thread()
+        _patch_bleak_jni()
+        _install_java_crash_handler()
         _initialized = True
         _log("android bleak JNI helpers preloaded on %s" % _python_main.name)
         return True
@@ -122,7 +155,6 @@ def _set_thread_loader():
         autoclass("java.lang.Thread").currentThread().setContextClassLoader(_app_classloader)
     except Exception:
         pass
-
 
 
 _jobs = queue.Queue()
@@ -144,12 +176,112 @@ def pump_android_jobs(max_n=32):
             job()
         except Exception:
             traceback.print_exc()
+            _log("pump_android_jobs: " + traceback.format_exc())
         n += 1
     return n
 
 
 def _on_main():
     return _python_main is not None and threading.current_thread() is _python_main
+
+
+def _on_ble_handler_thread():
+    if getattr(_tls, "on_ble_handler", False):
+        return True
+    if _handler_thread is None:
+        return False
+    try:
+        from jnius import autoclass
+        cur = autoclass("java.lang.Thread").currentThread()
+        if cur.equals(_handler_thread):
+            return True
+        if hasattr(cur, "getId") and cur.getId() == _handler_thread.getId():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _start_ble_handler_thread():
+    """Dedicated HandlerThread: has a Looper + the app ClassLoader.
+
+    connectGatt / GATT writes must run on a thread with a Looper. Doing
+    them on the activity thread would deliver callbacks onto the SDL
+    thread, where an exception kills the app (white flash).
+    """
+    global _handler, _handler_thread
+    if not is_android() or _handler is not None:
+        return
+    from jnius import autoclass
+    HandlerThread = autoclass("android.os.HandlerThread")
+    Handler = autoclass("android.os.Handler")
+    ht = HandlerThread("botcommander-ble")
+    if _app_classloader is not None:
+        try:
+            ht.setContextClassLoader(_app_classloader)
+        except Exception:
+            pass
+    ht.start()
+    looper = ht.getLooper()
+    handler = Handler(looper)
+    ev = threading.Event()
+
+    def setup():
+        _tls.on_ble_handler = True
+        _tls.on_app_java_thread = True
+        _set_thread_loader()
+        ev.set()
+
+    runnable = _runnable_cls()(setup)
+    _live.append(runnable)
+    handler.post(runnable)
+    if not ev.wait(10):
+        _log("BLE HandlerThread setup timed out")
+    _handler_thread = ht
+    _handler = handler
+    _live.append(ht)
+    _log("BLE HandlerThread started")
+
+
+def run_on_ble_handler(fn, timeout=30):
+    """Run fn on the BLE HandlerThread (app ClassLoader + Looper)."""
+    if not is_android():
+        return fn()
+    init_android_bleak_jni()
+    if _on_ble_handler_thread():
+        _set_thread_loader()
+        return fn()
+    if _handler is None:
+        return run_with_app_classloader(fn)
+
+    box = {}
+    ev = threading.Event()
+
+    def body():
+        _tls.on_ble_handler = True
+        _tls.on_app_java_thread = True
+        _set_thread_loader()
+        try:
+            box["v"] = fn()
+            box["ok"] = True
+        except Exception as e:
+            box["ok"] = False
+            box["e"] = e
+            box["tb"] = traceback.format_exc()
+        finally:
+            ev.set()
+
+    runnable = _runnable_cls()(body)
+    _live.append(runnable)
+    if len(_live) > 64:
+        del _live[:-32]
+    if not _handler.post(runnable):
+        raise RuntimeError("BLE HandlerThread rejected a job")
+    if not ev.wait(timeout):
+        raise TimeoutError("BLE handler job timed out after %ss" % timeout)
+    if not box.get("ok"):
+        raise box.get("e") or RuntimeError("BLE handler job failed")
+    return box.get("v")
 
 
 def start_app_java_thread(target, name="botcommander-ble"):
@@ -167,6 +299,7 @@ def start_app_java_thread(target, name="botcommander-ble"):
             target()
         except Exception:
             traceback.print_exc()
+            _log("java thread %s: %s" % (name, traceback.format_exc()))
         finally:
             _tls.on_app_java_thread = False
 
@@ -179,7 +312,7 @@ def start_app_java_thread(target, name="botcommander-ble"):
         jt.start()
         return _JavaThreadWrap(jt)
 
-    if _on_main() or getattr(_tls, "on_app_java_thread", False):
+    if _on_main() or getattr(_tls, "on_app_java_thread", False) or _on_ble_handler_thread():
         return _start()
     box = {}
     ev = threading.Event()
@@ -215,7 +348,7 @@ def run_with_app_classloader(fn):
     if not is_android():
         return fn()
     init_android_bleak_jni()
-    if getattr(_tls, "on_app_java_thread", False) or _on_main():
+    if getattr(_tls, "on_app_java_thread", False) or _on_main() or _on_ble_handler_thread():
         _set_thread_loader()
         return fn()
 
@@ -241,3 +374,221 @@ def run_with_app_classloader(fn):
         err = box.get("e") or RuntimeError("app ClassLoader job failed")
         raise err
     return box.get("v")
+
+
+def _guard_java_method(cls, name, fn):
+    def wrapped(*a, **k):
+        try:
+            return fn(*a, **k)
+        except Exception:
+            _log("JAVA->Python %s.%s: %s" % (cls.__name__, name, traceback.format_exc()))
+            return None
+    wrapped.__name__ = getattr(fn, "__name__", name)
+    wrapped.__doc__ = getattr(fn, "__doc__", None)
+    if hasattr(fn, "__dict__"):
+        for key, val in fn.__dict__.items():
+            try:
+                setattr(wrapped, key, val)
+            except Exception:
+                pass
+    for attr in ("__javasig__", "__javamethod__", "java_func"):
+        if hasattr(fn, attr):
+            try:
+                setattr(wrapped, attr, getattr(fn, attr))
+            except Exception:
+                pass
+    return wrapped
+
+
+def _guard_class_java_methods(cls):
+    if cls is None:
+        return 0
+    n = 0
+    for name, fn in list(vars(cls).items()):
+        if not callable(fn):
+            continue
+        if not (hasattr(fn, "__javasig__") or hasattr(fn, "__javamethod__")):
+            continue
+        setattr(cls, name, _guard_java_method(cls, name, fn))
+        n += 1
+    # jnius may have already snapshotted methods; update common tables.
+    for table_name in ("__javamethods__", "_javamethods", "__java_methods__"):
+        table = getattr(cls, table_name, None)
+        if not isinstance(table, (list, tuple, dict)):
+            continue
+        try:
+            if isinstance(table, dict):
+                for key, fn in list(table.items()):
+                    if callable(fn) and (hasattr(fn, "__javasig__") or hasattr(fn, "__javamethod__")):
+                        table[key] = getattr(cls, getattr(fn, "__name__", key), fn)
+            else:
+                pass
+        except Exception:
+            pass
+    _log("guarded %d Java->Python methods on %s" % (n, getattr(cls, "__name__", cls)))
+    return n
+
+
+def _patch_bleak_jni():
+    """Hop bleak p4android JNI to the HandlerThread and swallow callback leaks."""
+    global _patched_bleak
+    if _patched_bleak or not is_android():
+        return
+    try:
+        from bleak.backends.p4android import client, utils
+    except Exception as e:
+        _log("bleak p4android import for patch: %r" % e)
+        return
+
+    _guard_class_java_methods(getattr(client, "_PythonBluetoothGattCallback", None))
+    try:
+        from bleak.backends.p4android import scanner as p4scan
+        _guard_class_java_methods(getattr(p4scan, "_PythonScanCallback", None))
+    except Exception as e:
+        _log("scan callback guard: %r" % e)
+
+    orig_rs = utils.AsyncJavaCallbacks._result_state_unthreadsafe
+
+    def safe_rs(self, *a, **k):
+        try:
+            return orig_rs(self, *a, **k)
+        except Exception:
+            _log("bleak result_state: " + traceback.format_exc())
+
+    utils.AsyncJavaCallbacks._result_state_unthreadsafe = safe_rs
+
+    orig_paw = utils.AsyncJavaCallbacks.perform_and_wait
+
+    async def hopped_paw(self, dispatchApi, dispatchParams, resultApi, *args, **kwargs):
+        label = resultApi if isinstance(resultApi, str) else str(resultApi)
+        _crumb("connect: JNI %s" % label)
+
+        def _api(*_a, **_k):
+            return run_on_ble_handler(lambda: dispatchApi(*dispatchParams))
+
+        return await orig_paw(self, _api, (), resultApi, *args, **kwargs)
+
+    utils.AsyncJavaCallbacks.perform_and_wait = hopped_paw
+
+    orig_cb_init = client._PythonBluetoothGattCallback.__init__
+
+    def hopped_cb_init(self, bleak_client, loop):
+        def _go():
+            orig_cb_init(self, bleak_client, loop)
+        _crumb("connect: construct PythonBluetoothGattCallback")
+        run_on_ble_handler(_go)
+
+    client._PythonBluetoothGattCallback.__init__ = hopped_cb_init
+
+    orig_sn = client.BleakClientP4Android.start_notify
+
+    async def hopped_start_notify2(self, characteristic, callback, **kwargs):
+        # Run the original, but setCharacteristicNotification is inside it.
+        # Temporarily wrap __gatt method.
+        gatt = self.__gatt
+
+        class _Hop:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def setCharacteristicNotification(self, *a, **k):
+                return run_on_ble_handler(lambda: self._inner.setCharacteristicNotification(*a, **k))
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        if gatt is not None and not isinstance(gatt, _Hop):
+            self.__gatt = _Hop(gatt)
+        try:
+            return await orig_sn(self, characteristic, callback, **kwargs)
+        finally:
+            if gatt is not None:
+                self.__gatt = gatt
+
+    client.BleakClientP4Android.start_notify = hopped_start_notify2
+
+    orig_stop = client.BleakClientP4Android.stop_notify
+
+    async def hopped_stop_notify(self, characteristic):
+        gatt = self.__gatt
+
+        class _Hop:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def setCharacteristicNotification(self, *a, **k):
+                return run_on_ble_handler(lambda: self._inner.setCharacteristicNotification(*a, **k))
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        if gatt is not None and not isinstance(gatt, _Hop):
+            self.__gatt = _Hop(gatt)
+        try:
+            return await orig_stop(self, characteristic)
+        finally:
+            if gatt is not None:
+                self.__gatt = gatt
+
+    client.BleakClientP4Android.stop_notify = hopped_stop_notify
+
+    _patched_bleak = True
+    _log("bleak p4android JNI calls routed through BLE HandlerThread")
+
+
+def _install_java_crash_handler():
+    """Write a fsync'd note if a Java thread dies, then chain to the previous handler."""
+    global _java_crash_handler
+    if not is_android() or _java_crash_handler is not None:
+        return
+    try:
+        from jnius import PythonJavaClass, java_method, autoclass
+    except Exception as e:
+        _log("java crash handler import: %r" % e)
+        return
+
+    Thread = autoclass("java.lang.Thread")
+    prev = None
+    try:
+        prev = Thread.getDefaultUncaughtExceptionHandler()
+    except Exception:
+        prev = None
+
+    class CrashHandler(PythonJavaClass):
+        __javainterfaces__ = ["java/lang/Thread$UncaughtExceptionHandler"]
+
+        def __init__(self, previous):
+            super().__init__()
+            self._previous = previous
+
+        @java_method("(Ljava/lang/Thread;Ljava/lang/Throwable;)V")
+        def uncaughtException(self, thread, ex):
+            try:
+                detail = "JAVA CRASH on %s: %s" % (thread, ex)
+                try:
+                    StringWriter = autoclass("java.io.StringWriter")
+                    PrintWriter = autoclass("java.io.PrintWriter")
+                    sw = StringWriter()
+                    ex.printStackTrace(PrintWriter(sw))
+                    detail = "JAVA CRASH on %s:\n%s" % (thread, sw.toString())
+                except Exception:
+                    pass
+                _crumb("java uncaught: %s" % ex)
+                try:
+                    from droid_commander import write_crash_dump
+                    write_crash_dump(detail)
+                except Exception:
+                    _log(detail)
+            except Exception:
+                pass
+            try:
+                if self._previous is not None:
+                    self._previous.uncaughtException(thread, ex)
+            except Exception:
+                pass
+
+    handler = CrashHandler(prev)
+    _live.append(handler)
+    Thread.setDefaultUncaughtExceptionHandler(handler)
+    _java_crash_handler = handler
+    _log("Java uncaught-exception handler installed")
