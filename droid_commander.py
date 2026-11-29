@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -1155,27 +1155,64 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     pygame.display.init()
     import display as dispmod
     dispmod.enable_dpi_awareness()
+    try:
+        updmod.install_ssl()
+    except Exception as e:
+        log("ssl setup: %r" % e)
     dset = dispmod.Settings(os.path.join(data_dir(), "settings.json"))
     window = dispmod.apply_mode(pygame, dset.display, dset.window_size)
     if layout_size:
         window = pygame.display.set_mode(layout_size)
     screen = pygame.Surface((W, H))  # everything draws here; scaled to the window each frame
+    def ev_space():
+        return dispmod.event_size(window, (W, H))
+    def map_pos(pos):
+        return dispmod.to_canvas(pos, ev_space(), (W, H))
     def mpos():
-        return dispmod.to_canvas(pygame.mouse.get_pos(), window.get_size(), (W, H))
+        return map_pos(pygame.mouse.get_pos())
     def set_display(mode):
         nonlocal window
+        if is_android() and mode == "Full window":
+            mode = "Fullscreen"
         log("display: %s -> %s" % (dset.display, mode))
         try:
             if dset.display == "Windowed" and mode != "Windowed":
-                dset.window_size = list(window.get_size())
+                dset.window_size = list(ev_space())
         except Exception:
             pass
         window = dispmod.apply_mode(pygame, mode, dset.window_size)
+        if is_android():
+            # ChromeOS freeform windows often ignore SDL exclusive-fullscreen,
+            # so a flags check here used to bounce every attempt back to
+            # Windowed with a misleading banner. Immersive system bars are
+            # the real fullscreen on Android; keep the mode even if the
+            # FULLSCREEN flag is missing, and never fail silently.
+            immersive = dispmod.set_immersive(mode == "Fullscreen")
+            dset.display = mode
+            dset.save()
+            if mode == "Fullscreen":
+                state["status"] = ("Display: Fullscreen (immersive, system bars hidden). "
+                                   "Press Back or this button to return to a window."
+                                   if immersive else
+                                   "Display: Fullscreen requested. If the bars are still visible, "
+                                   "press this button again or use Back.")
+            else:
+                state["status"] = "Display: Windowed (freeform)."
+            try:
+                log("display applied mode=%s surface=%s window=%s flags=%s immersive=%s" % (
+                    mode, window.get_size(), ev_space(), window.get_flags(), immersive))
+            except Exception:
+                pass
+            return
         ok = (mode == "Windowed") or (window.get_flags() & (pygame.FULLSCREEN | pygame.NOFRAME))
         dset.display = mode if ok else "Windowed"; dset.save()
         if not ok:
             state["status"] = "That display mode didn't work here, so I switched back to Windowed."
     pygame.display.set_caption("%s %s" % (APP, VERSION))
+    try:
+        log("display surface=%s event_space=%s" % (window.get_size(), ev_space()))
+    except Exception:
+        pass
     clock = pygame.time.Clock()
     def _font(names, size, bold=False):
         try:
@@ -1520,6 +1557,16 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             state["aim"], state["aim_h"], state["aim_sent"] = b, 0, 0
             b.d.aim("start"); b.say("Aiming: back light on.")
 
+    LOG_VIEW = pygame.Rect(346, 168, 488, 516)
+
+    def log_file_text():
+        lp = os.path.join(data_dir(), "log.txt")
+        try:
+            with open(lp, encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except Exception as e:
+            return "(could not read log: %s)" % e
+
     def draw_log():
         text("Debug log", (346, 104), FB, ACC)
         lp = os.path.join(data_dir(), "log.txt")
@@ -1536,9 +1583,19 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     subprocess.Popen(["open", folder])
                 else:
                     subprocess.Popen(["xdg-open", folder])
-            except Exception as e:
+            except Exception:
                 state["status"] = "Open the folder yourself: %s" % folder
-        button((690, 104, 140, 30), "Open folder", open_folder, col=(0, 200, 140), f=FS)
+        def copy_log():
+            ok, how = dispmod.copy_text(log_file_text())
+            state["status"] = "Log copied to the clipboard." if ok else "Could not copy the log: %s" % how
+        def share_log():
+            ok, how = dispmod.share_text(log_file_text(), "Bot Commander log")
+            if ok and how == "share":
+                state["status"] = "Share sheet opened."
+            elif ok:
+                state["status"] = "Share isn't available here; the log was copied to the clipboard."
+            else:
+                state["status"] = "Could not share the log: %s" % how
         def probe():
             if state.get("probing"):
                 return
@@ -1547,20 +1604,44 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 try:
                     import bandprobe
                     pth = bandprobe.run_probe(data_dir(), log=log)
-                    state["status"] = "Probe saved (%s) - Open folder" % os.path.basename(pth)
+                    state["status"] = "Probe saved (%s) - Open folder / Share" % os.path.basename(pth)
                 except Exception as e:
                     log("band probe error: %r" % e); state["status"] = "Probe failed: %s" % e
                 state["probing"] = False
             threading.Thread(target=w, daemon=True).start()
-        button((540, 104, 140, 30), "Probing..." if state.get("probing") else "Probe band", probe, col=(150, 120, 255), enabled=not state.get("probing"), f=FS)
-        if frame % 30 == 0 or "loglines" not in state:
+        button((520, 104, 100, 30), "Probing..." if state.get("probing") else "Probe band", probe, col=(150, 120, 255), enabled=not state.get("probing"), f=FS)
+        button((624, 104, 72, 30), "Copy", copy_log, col=(0, 200, 140), f=FS)
+        if is_android():
+            button((700, 104, 72, 30), "Share", share_log, col=(0, 180, 220), f=FS)
+        else:
+            button((700, 104, 130, 30), "Open folder", open_folder, col=(0, 200, 140), f=FS)
+        if frame % 20 == 0 or "loglines" not in state:
             try:
                 with open(lp, encoding="utf-8", errors="replace") as f:
-                    state["loglines"] = f.read().splitlines()[-26:]
+                    state["loglines"] = f.read().splitlines()[-2000:] or ["(log is empty)"]
             except Exception:
                 state["loglines"] = ["(no log yet)"]
-        for i, ln in enumerate(state["loglines"]):
-            text(ln[:78], (346, 162 + i * 20), FS, (255, 120, 120) if "FAIL" in ln or "error" in ln.lower() else TXT)
+        lines = state["loglines"]
+        lh = 18
+        view = LOG_VIEW
+        max_scroll = max(0, len(lines) * lh - view.h)
+        scroll = max(0, min(int(state.get("log_scroll", max_scroll)), max_scroll))
+        state["log_scroll"] = scroll
+        pygame.draw.rect(screen, (22, 26, 40), view, border_radius=8)
+        pygame.draw.rect(screen, (60, 70, 96), view, 1, border_radius=8)
+        screen.set_clip(view.inflate(-2, -2))
+        y = view.y + 4 - scroll
+        for ln in lines:
+            if y + lh >= view.y and y <= view.bottom:
+                col = (255, 120, 120) if ("FAIL" in ln or "error" in ln.lower() or "CRASH" in ln) else TXT
+                screen.blit(FS.render(ln[:120], True, col), (view.x + 6, y))
+            y += lh
+        screen.set_clip(None)
+        if max_scroll:
+            bar_h = max(24, int(view.h * view.h / (view.h + max_scroll)))
+            bar_y = view.y + int((view.h - bar_h) * (scroll / max_scroll))
+            pygame.draw.rect(screen, (90, 100, 130), (view.right - 10, bar_y, 6, bar_h), border_radius=3)
+        text("Scroll with the wheel, trackpad or by dragging.", (346, 688), FS, DIM)
 
     def draw_keys():
         text("Keybinds", (346, 104), FB, ACC)
@@ -1592,36 +1673,78 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             elif ev.type == pygame.VIDEORESIZE and (dset.display == "Windowed" or is_android()):
                 dset.window_size = [max(480, ev.w), max(300, ev.h)]; dset.save()
                 try:
-                    window = pygame.display.set_mode((ev.w, ev.h), pygame.RESIZABLE)
+                    flags = pygame.RESIZABLE
+                    if is_android() and dset.display == "Fullscreen":
+                        flags |= pygame.FULLSCREEN
+                    window = pygame.display.set_mode((ev.w, ev.h), flags)
+                    if is_android():
+                        dispmod.set_immersive(dset.display == "Fullscreen")
                 except Exception:
                     pass
+            elif ev.type == getattr(pygame, "MOUSEWHEEL", -1) and state.get("page") == "log":
+                state["log_scroll"] = int(state.get("log_scroll", 0) - ev.y * 40)
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-                cp = dispmod.to_canvas(ev.pos, window.get_size(), (W, H))
+                # Android/ChromeOS synthesizes a mouse event for every finger
+                # tap. Handling both would toggle buttons like Debug log twice
+                # (open then immediately close). Finger events own those taps.
+                if getattr(ev, "touch", False):
+                    continue
+                cp = map_pos(ev.pos)
                 clicks.append(cp)
-                if b and b.mode == "Path" and CANVAS.collidepoint(cp) and not b.auto:
+                if state.get("page") == "log" and LOG_VIEW.collidepoint(cp):
+                    state["log_drag"] = (cp[1], state.get("log_scroll", 0))
+                elif b and b.mode == "Path" and CANVAS.collidepoint(cp) and not b.auto:
                     b.path_points = [cp]; state["drawing"] = True
             elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
                 state["drawing"] = False
-            elif ev.type == pygame.MOUSEMOTION and state.get("drawing") and b and CANVAS.collidepoint(dispmod.to_canvas(ev.pos, window.get_size(), (W, H))):
-                b.path_points.append(dispmod.to_canvas(ev.pos, window.get_size(), (W, H)))
+                state["log_drag"] = None
+            elif ev.type == pygame.MOUSEMOTION:
+                cp = map_pos(ev.pos)
+                if state.get("log_drag") and state.get("page") == "log":
+                    y0, s0 = state["log_drag"]
+                    state["log_scroll"] = int(s0 + (y0 - cp[1]))
+                elif state.get("drawing") and b and CANVAS.collidepoint(cp):
+                    b.path_points.append(cp)
             elif ev.type == pygame.JOYDEVICEADDED:
                 j = pygame.joystick.Joystick(ev.device_index); joys[j.get_instance_id()] = j
             elif ev.type == pygame.JOYDEVICEREMOVED:
                 joys.pop(ev.instance_id, None)
             elif ev.type in (getattr(pygame, "FINGERDOWN", -1), getattr(pygame, "FINGERMOTION", -1), getattr(pygame, "FINGERUP", -1)):
-                # SDL finger coords are 0..1; map onto the letterboxed canvas.
-                # Chromebook trackpads still use mouse events; this is extra for real touch.
+                # SDL finger coords are 0..1 of the window, not the surface.
                 try:
-                    wp = (ev.x * window.get_width(), ev.y * window.get_height())
-                    cp = dispmod.to_canvas(wp, window.get_size(), (W, H))
+                    cp = dispmod.map_finger(ev.x, ev.y, ev_space(), (W, H))
                 except Exception:
                     cp = None
                 if cp is not None and ev.type == getattr(pygame, "FINGERDOWN", -1):
                     clicks.append(cp)
                     state["_finger"] = ev.finger_id
+                    if state.get("page") == "log" and LOG_VIEW.collidepoint(cp):
+                        state["log_drag"] = (cp[1], state.get("log_scroll", 0))
+                if ev.type == getattr(pygame, "FINGERMOTION", -1) and state.get("log_drag") and cp is not None:
+                    y0, s0 = state["log_drag"]
+                    state["log_scroll"] = int(s0 + (y0 - cp[1]))
                 if ev.type == getattr(pygame, "FINGERUP", -1):
+                    state["log_drag"] = None
                     if state.get("_finger") == getattr(ev, "finger_id", None):
                         state["_finger"] = None
+            elif ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, getattr(pygame, "K_AC_BACK", -1)) and state.get("rebind"):
+                state["rebind"] = None
+            elif ev.type == pygame.KEYDOWN and ev.key == getattr(pygame, "K_AC_BACK", -1):
+                # Android / Chromebook back: leave immersive, then close overlays.
+                if state.get("text_focus") is not None:
+                    state["text_focus"].focus_text = False; state["text_focus"] = None
+                elif dset.display == "Fullscreen" and is_android():
+                    set_display("Windowed")
+                elif state.get("confirm_sleep"):
+                    state["confirm_sleep"] = None
+                elif state.get("settings_for"):
+                    state["settings_for"] = None
+                elif state.get("show_sensors"):
+                    state["show_sensors"] = False
+                elif state.get("page") in ("log", "keys", "band"):
+                    state["page"] = "droid"
+                else:
+                    running = False
             elif ev.type == pygame.KEYDOWN and state.get("rebind"):
                 act, kind = state["rebind"]; state["rebind"] = None
                 if kind == "key" and ev.key != pygame.K_ESCAPE:
@@ -1707,6 +1830,7 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 elif act == "deep_sleep": ask_sleep(pb)
                 elif act == "next_droid": joy_map[ev.instance_id] = joy_map.get(ev.instance_id, 0) + 1
 
+        clicks = dispmod.dedupe_clicks(clicks)
         # ---- input -> drive (each droid separately)
         b = active()
         drive = {id(x): [state["heading"].get(id(x), 0), 0, False] for x in brains()}
@@ -2037,12 +2161,39 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         text("Controls", (880, 80), FB)
         for i, s in enumerate(help_lines):
             text(s, (880, 118 + i * 21), FS, ACC if s.startswith(("KEYBOARD", "CONTROLLERS")) else TXT)
+        if upd.status != state.get("_upd_seen"):
+            asked = state.get("upd_user")
+            state["_upd_seen"] = upd.status
+            if upd.status == "offline":
+                state["status"] = "Offline: %s. Tap try again when you have a connection." % (
+                    updmod.short_error(upd.error) or "could not reach GitHub")
+            elif asked and upd.status == "uptodate":
+                state["status"] = "You're up to date (v%s)." % VERSION
+            elif upd.status == "available":
+                state["status"] = "Update available: %s." % (upd.latest or "new version")
+            elif upd.status == "error":
+                state["status"] = "Update failed: %s" % (updmod.short_error(upd.error) or upd.error or "unknown error")
+            if upd.status not in ("checking", "downloading"):
+                state["upd_user"] = False
         st = upd.status
-        lbl = {"checking": "Checking...", "uptodate": "Up to date (v%s)" % VERSION, "offline": "Offline - try again"}.get(st, "Check for updates")
-        button((880, 548, 268, 30), "< Back" if state.get("page") == "log" else "Debug log", lambda: state.__setitem__("page", "droid" if state.get("page") == "log" else "log"), col=(200, 200, 120), f=FS)
-        button((880, 586, 268, 30), "Display: %s  (F11)" % dset.display, lambda: set_display(dispmod.next_mode(dset.display)), col=(160, 160, 255), f=FS)
-        button((880, 624, 268, 30), "< Back" if state.get("page") == "keys" else "Keybinds", lambda: state.__setitem__("page", "droid" if state.get("page") == "keys" else "keys"), col=(0, 200, 255), f=FS)
-        button((880, 662, 268, 30), lbl, upd.check, col=(120, 130, 170), enabled=st not in ("checking", "downloading"), f=FS)
+        lbl = {"checking": "Checking...", "uptodate": "Up to date (v%s)" % VERSION,
+               "offline": "Offline - try again"}.get(st, "Check for updates")
+        def check_updates():
+            state["status"] = "Checking for updates..."
+            state["_upd_seen"] = "checking"
+            state["upd_user"] = True
+            upd.check()
+        def toggle_page(name):
+            state["page"] = "droid" if state.get("page") == name else name
+        disp_lbl = "Display: %s" % dset.display
+        if is_android():
+            disp_lbl += "  (Back)" if dset.display == "Fullscreen" else "  (tap)"
+        else:
+            disp_lbl += "  (F11)"
+        button((880, 548, 268, 30), "< Back" if state.get("page") == "log" else "Debug log", lambda: toggle_page("log"), col=(200, 200, 120), f=FS)
+        button((880, 586, 268, 30), disp_lbl, lambda: set_display(dispmod.next_mode(dset.display)), col=(160, 160, 255), f=FS)
+        button((880, 624, 268, 30), "< Back" if state.get("page") == "keys" else "Keybinds", lambda: toggle_page("keys"), col=(0, 200, 255), f=FS)
+        button((880, 662, 268, 30), lbl, check_updates, col=(120, 130, 170), enabled=st not in ("checking", "downloading"), f=FS)
         if st in ("available", "downloading", "ready", "error") and not upd.dismissed:
             r_ = pygame.Rect(330, 8, 520, 56)
             pygame.draw.rect(screen, (40, 120, 70), r_, border_radius=10)
@@ -2367,6 +2518,68 @@ def selftest():
     st2 = dm.Settings(path + "set"); check(st2.display == "Full window" and st2.window_size == [1400, 900], "display setting saved + restored")
     open(path + "set", "w").write("{bad"); check(dm.Settings(path + "set").display == "Windowed", "bad settings file falls back")
     check(kbm.Keybinds(path + "keys3").action_for_key("f11") == "fullscreen", "F11 bound to fullscreen")
+    # --- letterbox + HiDPI hit-testing (the v1.6.0 Chromebook bottom-right miss) ---
+    # Controls buttons in canvas space (same rects the UI uses):
+    ctrl = {"debug": (880, 548, 268, 30), "display": (880, 586, 268, 30),
+            "keys": (880, 624, 268, 30), "updates": (880, 662, 268, 30)}
+    scan = (32, 96, 270, 44)
+    def centre(r):
+        return (r[0] + r[2] // 2, r[1] + r[3] // 2)
+    def visual(canvas_xy, win):
+        s, (ox, oy), _ = dm.fit(win)
+        return (ox + canvas_xy[0] * s, oy + canvas_xy[1] * s)
+    # Letterboxed 16:9 window: every bottom-right button and SCAN must map back.
+    win = (960, 540)
+    for name, r in list(ctrl.items()) + [("scan", scan)]:
+        hit = dm.to_canvas(visual(centre(r), win), win)
+        check(dm.pointer_hits(hit, r), "letterbox click hits %s" % name)
+    # The v1.6.0 bug: events in window coords, mapping with a 2x surface size.
+    surface = (1920, 1080)
+    miss = 0
+    for name, r in ctrl.items():
+        ev = visual(centre(r), win)  # trackpad/mouse position in window coords
+        wrong = dm.to_canvas(ev, surface)
+        if not dm.pointer_hits(wrong, r):
+            miss += 1
+        right = dm.to_canvas(ev, win)
+        check(dm.pointer_hits(right, r), "window-space click hits %s (HiDPI-safe)" % name)
+    check(miss == 4, "using the 2x surface size misses all four bottom-right buttons")
+    # Finger 0..1 coords also use the window (event) size, not the surface.
+    fx, fy = visual(centre(ctrl["debug"]), win)
+    finger = dm.map_finger(fx / win[0], fy / win[1], win)
+    check(dm.pointer_hits(finger, ctrl["debug"]), "finger event hits Debug log")
+    # Mixing spaces (0..1 * window size, letterbox with the 2x surface) is the
+    # same bug as mouse events in window coords mapped with the surface size.
+    mixed_f = dm.to_canvas((fx, fy), surface)
+    check(not dm.pointer_hits(mixed_f, ctrl["debug"]), "mixed window/surface mapping misses Debug log")
+    # Same-tap mouse+finger duplicates must collapse so toggle buttons don't no-op.
+    twin = dm.dedupe_clicks([centre(ctrl["debug"]), (centre(ctrl["debug"])[0] + 2, centre(ctrl["debug"])[1] - 1)])
+    check(len(twin) == 1, "mouse+finger duplicate clicks collapse")
+    check(dm.dedupe_clicks([centre(ctrl["debug"]), centre(ctrl["keys"])]) == [centre(ctrl["debug"]), centre(ctrl["keys"])],
+          "distinct buttons are not collapsed")
+    check(dm.next_mode("Windowed", android=True) == "Fullscreen" and dm.next_mode("Fullscreen", android=True) == "Windowed"
+          and dm.next_mode("Full window", android=True) == "Fullscreen", "Android display cycles Windowed <-> Fullscreen")
+    check(dm.next_mode("Windowed", android=False) == "Full window", "desktop still has Full window")
+    check(um.short_error("SSL: CERTIFICATE_VERIFY_FAILED") == "SSL/certificate error (the app could not verify GitHub)"
+          and um.short_error("urlopen timed out") == "timed out reaching GitHub"
+          and "no network" in um.short_error("Temporary failure in name resolution"), "update error messages are readable")
+    ctx = um.install_ssl()
+    check(ctx is not None and hasattr(ctx, "check_hostname"), "ssl context installed")
+    # Toggle-button regression: two clicks in one frame must not undo the first.
+    page = {"page": "droid"}
+    def toggle():
+        page["page"] = "droid" if page["page"] == "log" else "log"
+    r = type("R", (), {"collidepoint": lambda self, c: dm.pointer_hits(c, ctrl["debug"])})()
+    raw = [centre(ctrl["debug"]), centre(ctrl["debug"])]
+    for c in raw:
+        if r.collidepoint(c):
+            toggle()
+    check(page["page"] == "droid", "duplicate raw clicks would bounce Debug log closed")
+    page["page"] = "droid"
+    for c in dm.dedupe_clicks(raw):
+        if r.collidepoint(c):
+            toggle()
+    check(page["page"] == "log", "deduped click opens the Debug log page")
     class FakeToy:
         Animations = __import__("spherov2.toy.r2d2", fromlist=["R2D2"]).R2D2.Animations
         name = "fake"; got = []
@@ -2603,6 +2816,13 @@ def main():
     except Exception:
         pass
     log("==== Bot Commander %s start (python %s, %s) ====" % (VERSION, sys.version.split()[0], sys.platform))
+    try:
+        import updater as _upd
+        ca = _upd.cert_file()
+        _upd.install_ssl()
+        log("ssl ca=%s" % (ca or "system-default"))
+    except Exception as e:
+        log("ssl setup: %r" % e)
     try:
         run_gui(demo="--demo" in sys.argv)
     except Exception:

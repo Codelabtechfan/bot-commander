@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt "pyinstaller>=6.10"
-      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui --hidden-import compat --hidden-import carpet droid_commander.py
+      - run: pyinstaller --onefile --windowed --name BotCommander --collect-all spherov2 --collect-all bleak --collect-submodules winrt --hidden-import bleak.backends.winrt --hidden-import modes --hidden-import band --hidden-import updater --hidden-import keybinds --hidden-import display --hidden-import battery --hidden-import bandprobe --hidden-import bots --hidden-import matrix --hidden-import robot_ui --hidden-import compat --hidden-import carpet --collect-all certifi droid_commander.py
       - name: Selftest built exe
         shell: pwsh
         run: |
@@ -57,6 +57,7 @@ jobs:
           --hidden-import keybinds --hidden-import display --hidden-import battery
           --hidden-import bandprobe --hidden-import bots --hidden-import matrix
           --hidden-import robot_ui --hidden-import compat --hidden-import carpet
+          --collect-all certifi
           droid_commander.py
       - name: Selftest built binary
         run: |

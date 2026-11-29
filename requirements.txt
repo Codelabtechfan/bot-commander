@@ -3,3 +3,4 @@ bleak>=0.22
 pygame>=2.5
 numpy
 transforms3d
+certifi

@@ -61,10 +61,12 @@ The Android build has the same features as Windows and Linux: Star Wars droids (
 
 On a touch screen, use the on-screen drive pad and hold buttons (the hit areas are a little larger than on desktop). Plug in a **keyboard** (including a Chromebook keyboard) and the same keybinds as desktop work, and you can still change them under **Keybinds**. A mouse, trackpad or gamepad also works.
 
+**Display** cycles windowed (freeform, system bars visible) and immersive fullscreen (system bars hidden). Press Back, or the Display button again, to leave fullscreen. **Debug log** opens an in-app scrollable viewer; use **Copy** or **Share** to get the log off the device. **Check for updates** / **Offline - try again** actually re-checks GitHub and shows the result (or the reason it could not connect).
+
 Saves stay in the app’s private storage.
 
 ## How to use (Chromebook)
-**Use the Android APK.** Install it from the release as above (ChromeOS will offer to install the APK). The window is resizable (freeform) and prefers landscape; the UI letterboxes if you change the shape. The Chromebook keyboard, trackpad and a gamepad all work, and a touchscreen (if you have one) uses the on-screen pad. The APK does **not** require a touchscreen or a phone radio, so it can be installed on clamshell Chromebooks.
+**Use the Android APK.** Install it from the release as above (ChromeOS will offer to install the APK). The window is resizable (freeform) and prefers landscape; the UI letterboxes if you change the shape, and clicks (trackpad, mouse or touch) are mapped through that letterbox, including the buttons in the bottom-right corner. The Chromebook keyboard, trackpad and a gamepad all work, and a touchscreen (if you have one) uses the on-screen pad. The APK does **not** require a touchscreen or a phone radio, so it can be installed on clamshell Chromebooks.
 
 You *can* install the Debian `.deb` inside ChromeOS Linux (Crostini): turn on Linux in Settings, download `bot-commander_<version>_amd64.deb`, and run `sudo apt install ./bot-commander_<version>_amd64.deb` in the Linux terminal. The app itself should start (it is a normal Debian-based package, built on Ubuntu 22.04). **Bluetooth Low Energy is usually not available in Crostini** — ChromeOS does not reliably pass the Bluetooth adapter through to the Linux container — so SCAN typically finds no robots. Prefer the APK on a Chromebook if you want to drive a droid or Sphero.
 
@@ -124,14 +126,15 @@ If you installed the Linux `.deb` or Arch package, **Update now** opens the rele
 If an update ever fails, the new version is saved next to the old one as `BotCommander-new.exe` (Windows), `BotCommander-new.AppImage`, or `BotCommander-new`.
 
 ## Problems?
-Click **Debug log** to see what the app is doing. **Open folder** opens the saves folder (`%APPDATA%\BotCommander` on Windows, `~/.config/bot-commander` on Linux). On Android the saves live in app storage and the path is shown in the status line. Send `log.txt` from there if something isn't working. Crashes are saved in `crash.txt`.
+Click **Debug log** to see what the app is doing — it opens an in-app scrollable viewer. On Windows and Linux, **Open folder** opens the saves folder (`%APPDATA%\BotCommander` on Windows, `~/.config/bot-commander` on Linux). On Android, use **Copy** or **Share** to get `log.txt` off the device (saves live in private app storage; the path is shown in the viewer). Send that log if something isn't working. Crashes are saved in `crash.txt`.
 
 
 ## Android limitations
 Almost everything in the desktop app is in the Android build. These are the things Android (or the libraries we use) will not let us do the same way:
 
-- The in-app updater cannot swap the running APK itself. **Update now** opens the new APK download (or the releases page) so you can install it.
-- **Open folder** cannot open a system file manager into private app storage; it shows the path instead.
+- The in-app updater cannot swap the running APK itself. **Update now** opens the new APK download (or the releases page) so you can install it. **Offline - try again** re-checks GitHub (the APK includes CA certificates so HTTPS works) and shows why a check failed if it cannot connect.
+- **Open folder** cannot open a system file manager into private app storage. Use **Copy** or **Share** on the Debug log page instead; the path is still shown in the viewer.
+- **Display** uses immersive fullscreen (hiding the system bars) rather than a desktop-style exclusive/borderless mode, which ChromeOS often rejects in a freeform window. Back returns to a window.
 - Bluetooth uses bleak’s python-for-android backend, which is less well tested than the Windows and Linux backends. Scan filters and BLE indications (notifications without a reply) are missing in that backend. Normal connect, write and notify used for Sphero / Force Band are implemented, but this has not been run on a wide range of phones.
 - On Android 11 and older, the system treats a BLE scan as a location scan, so Android will ask for the Location permission. The app does not read your GPS.
 - Do not pair the robot in the system Bluetooth settings (same as desktop).

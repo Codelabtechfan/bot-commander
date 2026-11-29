@@ -5,8 +5,77 @@ a portable AppImage or tarball binary. System packages (.deb / pacman) are not
 overwritten — the releases page is opened instead so you can install the new
 package with your package manager.
 """
-import json, ntpath, os, posixpath, re, shutil, subprocess, sys, tarfile, tempfile, threading, urllib.request
+import json, ntpath, os, posixpath, re, shutil, ssl, subprocess, sys, tarfile, tempfile, threading, urllib.request
 from compat import is_android
+
+_SSL_CTX = None
+
+
+def cert_file():
+    """CA bundle used for HTTPS. Prefer certifi (bundled in the APK / frozen exe)."""
+    candidates = []
+    try:
+        import certifi
+        candidates.append(certifi.where())
+    except Exception:
+        pass
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, "cacert.pem"))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "certifi", "cacert.pem"))
+        candidates.append(os.path.join(meipass, "cacert.pem"))
+    env = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+    if env:
+        candidates.append(env)
+    for pth in candidates:
+        if pth and os.path.isfile(pth):
+            return pth
+    return None
+
+
+def install_ssl():
+    """Install a default HTTPS context that can verify certificates on Android."""
+    global _SSL_CTX
+    if _SSL_CTX is not None:
+        return _SSL_CTX
+    cafile = cert_file()
+    try:
+        ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    except Exception:
+        ctx = ssl.create_default_context()
+        cafile = None
+    if cafile:
+        os.environ.setdefault("SSL_CERT_FILE", cafile)
+        os.environ.setdefault("REQUESTS_CA_BUNDLE", cafile)
+    try:
+        ssl._create_default_https_context = lambda: ctx
+    except Exception:
+        pass
+    _SSL_CTX = ctx
+    return ctx
+
+
+def urlopen(req, timeout=8):
+    return urllib.request.urlopen(req, timeout=timeout, context=install_ssl())
+
+
+def short_error(err):
+    """A short, user-facing reason for an update-check failure."""
+    s = (err or "").strip()
+    low = s.lower()
+    if "certificate" in low or "ssl" in low or "certifi" in low:
+        return "SSL/certificate error (the app could not verify GitHub)"
+    if "timed out" in low or "timeout" in low:
+        return "timed out reaching GitHub"
+    if any(k in low for k in ("name or service not known", "temporary failure", "network is unreachable",
+                              "no address associated", "nodename nor servname", "errno 7", "errno 8", "errno 101")):
+        return "no network"
+    if "gaierror" in low or "urlerror" in low or "offlin" in low:
+        return "could not reach GitHub"
+    s = s.replace("\n", " ").strip()
+    return (s[:120] + "…") if len(s) > 120 else s
+
 
 REPO = "Codelabtechfan/bot-commander"
 API = "https://api.github.com/repos/%s/releases/latest" % REPO
@@ -158,7 +227,7 @@ class Updater:
     def _check(self):
         try:
             req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json", "User-Agent": "BotCommander"})
-            with urllib.request.urlopen(req, timeout=8) as r:
+            with urlopen(req, timeout=8) as r:
                 data = json.load(r)
             self.latest = data.get("tag_name", "")
             self.url = data.get("html_url")
@@ -200,7 +269,7 @@ class Updater:
                 ext = os.path.splitext(name)[1] or ".exe"
                 tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s%s" % (ver, ext))
             req = urllib.request.Request(self.asset["browser_download_url"], headers={"User-Agent": "BotCommander"})
-            with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+            with urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
                 total = int(r.headers.get("Content-Length") or self.asset.get("size") or 0)
                 done = 0
                 while True:
