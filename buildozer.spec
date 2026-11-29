@@ -9,7 +9,7 @@ source.exclude_patterns = *.apk,*.aab,*.exe,*.pyc
 version.regex = VERSION = "([0-9.]+)"
 version.filename = %(source.dir)s/droid_commander.py
 # Same Python stack as the desktop app. bleak 1.1.1+ has p4android BLE fixes.
-requirements = python3,pygame,numpy,pyjnius,android,bleak==1.1.1,spherov2==0.12.1,transforms3d
+requirements = python3,pygame,numpy==1.22.3,pyjnius,android,bleak==1.1.1,spherov2==0.12.1,transforms3d
 presplash.filename = %(source.dir)s/packaging/bot-commander.png
 icon.filename = %(source.dir)s/packaging/bot-commander.png
 # All orientations so ChromeOS freeform / flip windows work; we letterbox the UI.
@@ -32,6 +32,7 @@ android.meta_data = WindowManagerPreference:FreeformWindowSize=tablet,WindowMana
 android.allow_backup = True
 p4a.bootstrap = sdl2
 p4a.hook = packaging/android/p4a_hook.py
+p4a.local_recipes = packaging/android/p4a-recipes
 
 [buildozer]
 log_level = 2
