@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -72,6 +72,8 @@ def data_dir():
     return d
 
 
+_alog = None
+
 def log(msg):
     try:
         lp = os.path.join(data_dir(), "log.txt")
@@ -81,6 +83,20 @@ def log(msg):
             f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
     except Exception:
         pass
+    try:
+        print(msg)
+        sys.stdout.flush()
+    except Exception:
+        pass
+    if is_android():
+        try:
+            global _alog
+            if _alog is None:
+                from jnius import autoclass
+                _alog = autoclass("android.util.Log")
+            _alog.i("BotCommander", str(msg)[:4000])
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- personality
@@ -280,8 +296,12 @@ class FreshBleakAdapter:
         import asyncio, bleak
         self._loop = asyncio.new_event_loop()
         self._lock = threading.Lock()
-        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
+        try:
+            from android_bleak import start_app_java_thread
+            self._thread = start_app_java_thread(self._loop.run_forever, "bleak-loop")
+        except Exception:
+            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+            self._thread.start()
         try:
             self._dev = bleak.BleakClient(address, timeout=10.0, winrt={"use_cached_services": False})
         except TypeError:
@@ -868,11 +888,22 @@ class RealDroid:
 
 
 def scan(timeout=10.0):
-    """Return list of supported droids and Sphero robots nearby."""
+    """Return list of supported droids and Sphero robots nearby.
+
+    This is the exact function the GUI SCAN button calls (from a worker
+    thread). On Android, bleak's Java helpers must be resolved via the app
+    ClassLoader, so the find_toys call is run on a Java thread.
+    """
     from spherov2 import scanner
     types = bots.toy_classes()
     log("scan start (%.0fs)" % timeout)
-    toys = scanner.find_toys(timeout=timeout, toy_types=types)
+    def _find():
+        return scanner.find_toys(timeout=timeout, toy_types=types)
+    if is_android():
+        from android_bleak import run_with_app_classloader
+        toys = run_with_app_classloader(_find)
+    else:
+        toys = _find()
     log("scan found: %s" % [(getattr(t, "name", "?"), type(t).__name__) for t in toys])
     names = set(bots.ALL_MODELS)
     return [t for t in toys if type(t).__name__ in names]
@@ -1147,6 +1178,11 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     pygame.init()
     pygame.joystick.init()
     if is_android() and not selftest_frames:
+        try:
+            from android_bleak import init_android_bleak_jni
+            init_android_bleak_jni()
+        except Exception as e:
+            log("android bleak JNI init: %r" % e)
         try:
             request_android_permissions()
         except Exception as e:
@@ -2923,20 +2959,21 @@ def _scan_test_start_watchdog(seconds, done, helpers_ok):
 
 
 def run_scan_test(timeout=8.0):
-    """Exercise the same import and scan path as the SCAN button.
+    """Exercise the exact function and thread model the SCAN button uses.
 
-    Returns (ok, message). ok is True if the path ran without a missing-module
-    or missing-Java-class error. An emulator with no BLE adapter may report
-    'Bluetooth unavailable/off' — that is acceptable.
+    The GUI calls scan() from a Python threading.Thread (do_scan). The
+    emulator test must do the same; running find_toys on the activity
+    thread hides the ClassLoader bug that Chromebook users hit.
     """
     lines = []
-    helpers_ok = [not is_android()]  # desktop has no p4android Java helpers to load
+    helpers_ok = [not is_android()]
     done = threading.Event()
+    box = {}
     try:
         import bleak
         lines.append("imported bleak %s" % getattr(bleak, "__version__", "?"))
         _scan_test_emit(lines[-1])
-        from spherov2 import scanner
+        from spherov2 import scanner  # noqa: F401
         lines.append("imported spherov2.scanner")
         _scan_test_emit(lines[-1])
         from spherov2.adapter.bleak_adapter import BleakAdapter  # noqa: F401
@@ -2948,29 +2985,50 @@ def run_scan_test(timeout=8.0):
             except Exception as e:
                 lines.append("permissions: %r" % e)
                 _scan_test_emit(lines[-1])
-            _scan_test_emit("loading p4android Java helpers")
-            from bleak.backends.p4android import defs as _defs
+            from android_bleak import init_android_bleak_jni
+            init_android_bleak_jni()
             from jnius import autoclass
-            lines.append("p4android PythonScanCallback=%s" % _defs.PythonScanCallback)
-            _scan_test_emit(lines[-1])
-            lines.append("p4android PythonBluetoothGattCallback=%s" % _defs.PythonBluetoothGattCallback)
-            _scan_test_emit(lines[-1])
-            # jnius proxy construction looks up these inner interfaces by name
-            iface = autoclass("com.github.hbldh.bleak.PythonScanCallback$Interface")
-            gatt_iface = autoclass("com.github.hbldh.bleak.PythonBluetoothGattCallback$Interface")
-            lines.append("p4android PythonScanCallback$Interface=%s" % iface)
-            _scan_test_emit(lines[-1])
-            lines.append("p4android PythonBluetoothGattCallback$Interface=%s" % gatt_iface)
-            _scan_test_emit(lines[-1])
+            for name in (
+                "com.github.hbldh.bleak.PythonScanCallback",
+                "com.github.hbldh.bleak.PythonScanCallback$Interface",
+                "com.github.hbldh.bleak.PythonBluetoothGattCallback",
+                "com.github.hbldh.bleak.PythonBluetoothGattCallback$Interface",
+            ):
+                cls = autoclass(name)
+                lines.append("p4android %s=%s" % (name.split(".")[-1], cls))
+                _scan_test_emit(lines[-1])
             helpers_ok[0] = True
-        # Bleak's p4android backend awaits a permission dialog with no
-        # timeout. Run find_toys on this thread (JNI must use the activity
-        # classloader) and let a watchdog break a hang.
-        _scan_test_start_watchdog(timeout + 20.0, done, helpers_ok)
-        _scan_test_emit("calling scanner.find_toys(timeout=%.1f)" % timeout)
-        toys = scanner.find_toys(timeout=timeout, toy_types=bots.toy_classes())
+        _scan_test_start_watchdog(timeout + 25.0, done, helpers_ok)
+        # Same function and same thread model as do_scan / the SCAN button.
+        def worker():
+            try:
+                _scan_test_emit("calling scan() on a background thread (GUI SCAN path)")
+                toys = scan(timeout=timeout)
+                box["toys"] = toys
+                box["ok"] = True
+            except Exception as e:
+                box["ok"] = False
+                box["e"] = e
+                box["tb"] = traceback.format_exc()
+            finally:
+                done.set()
+
+        threading.Thread(target=worker, name="do_scan", daemon=True).start()
+        if not done.wait(timeout + 30.0):
+            raise TimeoutError("scan() on the GUI worker thread did not finish within %.0fs" % (timeout + 30.0))
+        if not box.get("ok"):
+            err_obj = box.get("e")
+            tb = box.get("tb") or traceback.format_exc()
+            err = "%s: %s" % (type(err_obj).__name__, err_obj)
+            lines.append(err)
+            if _scan_test_is_fatal(err + "\n" + tb):
+                return False, "SCAN_TEST FAIL %s\n%s\n%s" % (err, "\n".join(lines), tb)
+            if _scan_test_is_ble_env(err + "\n" + tb):
+                return True, "SCAN_TEST OK (no BLE / expected): %s\n%s" % (err, "\n".join(lines))
+            return False, "SCAN_TEST FAIL unexpected: %s\n%s\n%s" % (err, "\n".join(lines), tb)
+        toys = box.get("toys") or []
         names = []
-        for t_ in toys or []:
+        for t_ in toys:
             names.append("%s/%s" % (getattr(t_, "name", "?"), type(t_).__name__))
         lines.append("scan ok: found %d toy(s)%s" % (len(names), (": " + ", ".join(names) if names else "")))
         return True, "SCAN_TEST OK\n" + "\n".join(lines)
@@ -3008,6 +3066,12 @@ def main():
         sys.stdout = open(os.devnull, "w")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w")
+    if is_android():
+        try:
+            from android_bleak import init_android_bleak_jni
+            init_android_bleak_jni()
+        except Exception as e:
+            log("android bleak JNI init: %r" % e)
     if "--selftest" in sys.argv:
         if getattr(sys, "frozen", False):
             sys.stdout = sys.stderr = open(os.path.join(os.getcwd(), "selftest_log.txt"), "w", buffering=1)

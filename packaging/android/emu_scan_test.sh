@@ -1,12 +1,15 @@
 #!/bin/bash
-# Install the APK on an already-booted emulator, launch --scan-test, and fail
-# if SCAN hits ClassNotFoundException / ImportError / a JVM class error.
-# "Bluetooth unavailable/off" is an acceptable result (logged exactly).
+# 1) Install the official v1.6.3 APK, tap the real SCAN button, and require
+#    the ClassNotFoundException (proves the test reproduces the bug).
+# 2) Install the APK under test, run --scan-test through the same scan()
+#    function + worker thread the GUI uses, and require no class/import error.
 set -euo pipefail
 
 PKG="org.codelabtechfan.botcommander"
 ACTIVITY="$PKG/org.kivy.android.PythonActivity"
 TIMEOUT="${SCAN_TEST_TIMEOUT:-120}"
+HERE=$(cd "$(dirname "$0")" && pwd)
+V163_URL="${V163_APK_URL:-https://github.com/Codelabtechfan/bot-commander/releases/download/v1.6.3/BotCommander-1.6.3.apk}"
 
 APK="${1:-}"
 if [[ -z "$APK" ]]; then
@@ -20,11 +23,10 @@ if [[ -z "$APK" || ! -f "$APK" ]]; then
     ls -la dist/android 2>/dev/null || true
     exit 1
 fi
-echo "Using APK: $APK ($(wc -c < "$APK") bytes)"
+echo "Using candidate APK: $APK ($(wc -c < "$APK") bytes)"
 
 echo "Waiting for adb device..."
 adb wait-for-device
-# boot_completed can flip after wait-for-device; give it a real window.
 for i in $(seq 1 90); do
     boot=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
     if [[ "$boot" == "1" ]]; then
@@ -38,11 +40,16 @@ for i in $(seq 1 90); do
         exit 1
     fi
 done
-# A short settle so package manager is up
 sleep 3
 adb shell echo ok >/dev/null
 adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 adb shell input keyevent KEYCODE_MENU >/dev/null 2>&1 || true
+
+# Root is available on the AVD and lets us read the app's log.txt
+# (release APKs are not debuggable, so run-as often fails).
+adb root >/dev/null 2>&1 || true
+sleep 2
+adb wait-for-device
 
 grant_perms() {
     echo "Granting Bluetooth / location permissions (ignore unsupported ones)"
@@ -67,71 +74,181 @@ grant_perms() {
     adb shell cmd bluetooth_manager enable 2>/dev/null || true
 }
 
-# Bleak's p4android scanner waits forever on a permission callback.
-# Tap Allow / "While using the app" if a system dialog is showing.
-tap_permission_allow() {
-    adb shell uiautomator dump /sdcard/uidump.xml >/dev/null 2>&1 || return 0
-    adb pull /sdcard/uidump.xml uidump.xml >/dev/null 2>&1 || return 0
-    python3 - <<'PY' || true
-import re, pathlib, subprocess
-p = pathlib.Path("uidump.xml")
-if not p.exists():
-    raise SystemExit(0)
-xml = p.read_text(errors="replace")
-labels = (
-    "allow all the time",
-    "while using the app",
-    "allow only while using the app",
-    "allow anyway",
-    "allow",
-)
-best = None
-for m in re.finditer(r"<node[^>]*/?>", xml):
-    node = m.group(0)
-    tm = re.search(r'\btext="([^"]*)"', node)
-    bm = re.search(r'\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-    if not tm or not bm:
-        continue
-    text = tm.group(1).strip().lower()
-    if not text:
-        continue
-    x1, y1, x2, y2 = map(int, bm.groups())
-    for i, lab in enumerate(labels):
-        if text == lab:
-            cand = (i, (x1 + x2) // 2, (y1 + y2) // 2, tm.group(1))
-            if best is None or cand[0] < best[0]:
-                best = cand
-            break
-if best:
-    print("Tapping permission button %r at %s,%s" % (best[3], best[1], best[2]))
-    subprocess.run(["adb", "shell", "input", "tap", str(best[1]), str(best[2])], check=False)
-PY
+install_apk() {
+    local apk="$1"
+    echo "Installing $apk"
+    if ! adb install -r -t -g "$apk"; then
+        sleep 5
+        adb install -r -t -g "$apk"
+    fi
+    grant_perms
 }
 
-echo "Installing $APK"
-# -g grants all runtime permissions declared in the manifest. Retry once if
-# the package manager is briefly busy. Permissions MUST be granted after the
-# package exists; granting beforehand is a no-op on a fresh emulator.
-if ! adb install -r -t -g "$APK"; then
-    sleep 5
-    adb install -r -t -g "$APK"
-fi
-grant_perms
+start_logcat() {
+    local log="$1"
+    : > "$log"
+    adb logcat -c || true
+    adb logcat -v time > "$log" 2>/dev/null &
+    echo $!
+}
 
+stop_logcat() {
+    local pid="${1:-}"
+    sleep 1
+    if [[ -n "$pid" ]]; then
+        kill "$pid" >/dev/null 2>&1 || true
+        wait "$pid" 2>/dev/null || true
+    fi
+}
+
+pull_app_log() {
+    local dest="$1"
+    : > "$dest"
+    for p in \
+        /data/data/$PKG/files/log.txt \
+        /data/user/0/$PKG/files/log.txt
+    do
+        if adb shell "test -f $p && cat $p" > "$dest" 2>/dev/null; then
+            if [[ -s "$dest" ]]; then
+                echo "Pulled app log $p ($(wc -l < "$dest") lines)"
+                return 0
+            fi
+        fi
+    done
+    echo "No app log.txt readable"
+    return 1
+}
+
+has_cnfe() {
+    local f="$1"
+    grep -E 'ClassNotFoundException|NoClassDefFoundError' "$f" >/dev/null 2>&1 \
+        && grep -E 'PythonScanCallback|PythonBluetoothGattCallback|hbldh.bleak' "$f" >/dev/null 2>&1
+}
+
+has_scan_failed_cnfe() {
+    local f="$1"
+    grep -E 'Scan failed:.*ClassNotFoundException|Scan failed:.*PythonScanCallback' "$f" >/dev/null 2>&1
+}
+
+pip install --user -q pillow >/dev/null 2>&1 || pip3 install -q pillow >/dev/null 2>&1 || true
+
+tap_scan_button() {
+    # Prefer a real screenshot of the pygame SCAN button; fall back to
+    # a few letterboxed guesses for a 1180x720 canvas.
+    local cap=screen.png
+    adb exec-out screencap -p > "$cap" 2>/dev/null || true
+    if [[ -s "$cap" ]]; then
+        if python3 "$HERE/tap_scan_button.py" "$cap" | tee scan_button.txt; then
+            local xy
+            xy=$(awk '/^SCAN_BUTTON/{print $2, $3}' scan_button.txt)
+            if [[ -n "$xy" ]]; then
+                echo "Tapping SCAN at $xy (from screencap)"
+                # shellcheck disable=SC2086
+                adb shell input tap $xy
+                return 0
+            fi
+        fi
+    fi
+    echo "Screenshot locator missed; trying letterbox guesses"
+    local guesses=(
+        "69 154"
+        "75 135"
+        "69 754"
+        "90 200"
+        "120 180"
+        "70 250"
+        "80 320"
+    )
+    local g
+    for g in "${guesses[@]}"; do
+        echo "Tapping guess $g"
+        # shellcheck disable=SC2086
+        adb shell input tap $g
+        sleep 0.4
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Phase A: official v1.6.3 must still fail on the real GUI SCAN button.
+# ---------------------------------------------------------------------------
+echo "======= PHASE A: reproduce v1.6.3 GUI SCAN ClassNotFoundException ======="
+V163_APK="BotCommander-1.6.3-official.apk"
+if [[ ! -f "$V163_APK" ]]; then
+    echo "Downloading official v1.6.3 APK"
+    curl -fsSL -o "$V163_APK" "$V163_URL"
+fi
+echo "Official v1.6.3 APK: $(wc -c < "$V163_APK") bytes"
+install_apk "$V163_APK"
+
+LOG_A=emu_scan_v163_logcat.txt
+LPID=$(start_logcat "$LOG_A")
+echo "Starting v1.6.3 GUI (no --scan-test extras)"
+adb shell am start -n "$ACTIVITY" -a android.intent.action.MAIN
+grant_perms
+# First launch unpacks the Python bundle and draws the pygame UI.
+echo "Waiting for v1.6.3 UI (first launch unpacks the Python bundle)..."
+ready=0
+for i in $(seq 1 90); do
+    if grep -E 'pythonutil: Initialized|Loading library: python3|Android SDL|onCreate|Choreographer' "$LOG_A" >/dev/null 2>&1; then
+        sleep 15
+        ready=1
+        break
+    fi
+    sleep 2
+done
+if [[ $ready -eq 0 ]]; then
+    echo "v1.6.3 did not appear to start in time; still trying to tap SCAN"
+    sleep 15
+fi
+
+# A couple of attempts: dismiss an OS permission dialog if any, then tap SCAN.
+for attempt in 1 2 3; do
+    echo "v1.6.3 SCAN tap attempt $attempt"
+    adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    tap_scan_button
+    sleep 6
+    pull_app_log emu_scan_v163_app_log.txt || true
+    if has_cnfe "$LOG_A" || has_cnfe emu_scan_v163_app_log.txt || has_scan_failed_cnfe "$LOG_A" || has_scan_failed_cnfe emu_scan_v163_app_log.txt; then
+        break
+    fi
+done
+stop_logcat "$LPID"
+pull_app_log emu_scan_v163_app_log.txt || true
+cat "$LOG_A" emu_scan_v163_app_log.txt > emu_scan_v163_combined.txt 2>/dev/null || cp "$LOG_A" emu_scan_v163_combined.txt
+
+echo "======= v1.6.3 relevant log ======="
+grep -E 'SCAN_TEST|Scan failed|ClassNotFound|PythonScanCallback|hbldh|BotCommander|scan start' emu_scan_v163_combined.txt | tail -n 80 || true
+echo "======= end v1.6.3 relevant log ======="
+
+if has_cnfe emu_scan_v163_combined.txt || has_scan_failed_cnfe emu_scan_v163_combined.txt; then
+    line=$(grep -E 'ClassNotFoundException|Scan failed:.*PythonScanCallback' emu_scan_v163_combined.txt | head -n 1)
+    echo "REPRO_V1.6.3_FAIL $line" | tee emu_scan_repro_v163.txt
+    echo "PHASE A PASSED: v1.6.3 GUI SCAN reproduced ClassNotFoundException"
+else
+    echo "FAIL: could not reproduce v1.6.3 GUI SCAN ClassNotFoundException" >&2
+    echo "----- v1.6.3 app log -----"
+    cat emu_scan_v163_app_log.txt 2>/dev/null || true
+    echo "----- last 80 v1.6.3 logcat lines -----"
+    tail -n 80 "$LOG_A" || true
+    exit 1
+fi
+
+adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+adb uninstall "$PKG" >/dev/null 2>&1 || true
+sleep 2
+
+# ---------------------------------------------------------------------------
+# Phase B: candidate APK, same scan() + worker-thread path as the SCAN button.
+# ---------------------------------------------------------------------------
+echo "======= PHASE B: v1.6.4+ --scan-test on the GUI SCAN thread model ======="
+install_apk "$APK"
 LOG=emu_scan_logcat.txt
-: > "$LOG"
-adb logcat -c || true
-# Keep a full logcat running so we do not miss python / JNI lines.
-adb logcat -v time > "$LOG" 2>/dev/null &
-LOGCAT_PID=$!
-trap 'kill $LOGCAT_PID >/dev/null 2>&1 || true' EXIT
+LPID=$(start_logcat "$LOG")
+trap 'kill $LPID >/dev/null 2>&1 || true' EXIT
 
 echo "Starting scan-test activity"
 adb shell am start -n "$ACTIVITY" --es scan_test 1 --es args "--scan-test"
-# Re-grant immediately after launch in case the installer -g missed one,
-# then dismiss a permission dialog if bleak still prompted.
 grant_perms
-tap_permission_allow
 
 found=0
 for i in $(seq 1 "$TIMEOUT"); do
@@ -139,40 +256,22 @@ for i in $(seq 1 "$TIMEOUT"); do
         found=1
         break
     fi
-    # If the process crashed hard, don't wait the full timeout
     if grep -E 'ClassNotFoundException|FATAL EXCEPTION' "$LOG" >/dev/null 2>&1; then
-        if ! grep -E 'SCAN_TEST( RESULT)?:' "$LOG" >/dev/null 2>&1; then
-            # Give Python a couple of extra seconds to print SCAN_TEST FAIL
-            sleep 3
-        fi
+        sleep 3
         if grep -E 'SCAN_TEST( RESULT)?:' "$LOG" >/dev/null 2>&1; then
             found=1
         fi
         break
     fi
-    # Retry grants / Allow taps early while bleak may be waiting on a dialog
-    if [[ $i -le 25 && $((i % 2)) -eq 0 ]]; then
-        adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
-        adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
-        tap_permission_allow
-    fi
     sleep 1
 done
 
-# Flush a last dump in case the background logcat is slightly behind
-sleep 1
-kill "$LOGCAT_PID" >/dev/null 2>&1 || true
-wait "$LOGCAT_PID" 2>/dev/null || true
+stop_logcat "$LPID"
 trap - EXIT
-# Also merge a snapshot dump so we do not lose the last lines
-adb logcat -d -v time >> "${LOG}.tail" 2>/dev/null || true
-if [[ -s "${LOG}.tail" ]]; then
-    cat "${LOG}.tail" >> "$LOG" || true
-    rm -f "${LOG}.tail"
-fi
+adb logcat -d -v time >> "$LOG" 2>/dev/null || true
 
 echo "======= logcat (relevant) ======="
-grep -E 'SCAN_TEST|BotCommander|ClassNotFound|ImportError|ModuleNotFound|JVM exception|PythonScanCallback|FATAL EXCEPTION|AndroidRuntime|python' "$LOG" | grep -v -E 'memtrack|wifi_forwarder|netmgr' | tail -n 120 || true
+grep -E 'SCAN_TEST|BotCommander|ClassNotFound|ImportError|ModuleNotFound|JVM exception|PythonScanCallback|FATAL EXCEPTION|AndroidRuntime|calling scan' "$LOG" | tail -n 160 || true
 echo "======= end relevant logcat ======="
 
 if ! grep -E 'SCAN_TEST( RESULT)?:' "$LOG" >/dev/null 2>&1; then
@@ -185,7 +284,6 @@ if ! grep -E 'SCAN_TEST( RESULT)?:' "$LOG" >/dev/null 2>&1; then
     exit 1
 fi
 
-# Collect every SCAN_TEST line for the release report
 echo "======= SCAN_TEST lines ======="
 grep -E 'SCAN_TEST' "$LOG" | tee emu_scan_result.txt
 echo "======= end SCAN_TEST lines ======="
@@ -202,5 +300,10 @@ if ! grep -E 'SCAN_TEST OK|SCAN_TEST RESULT: OK' "$LOG" >/dev/null 2>&1; then
     echo "FAIL: SCAN_TEST did not report OK" >&2
     exit 1
 fi
+if ! grep -E 'background thread|GUI SCAN path' "$LOG" >/dev/null 2>&1; then
+    echo "FAIL: scan-test did not go through the GUI worker-thread path" >&2
+    exit 1
+fi
+echo "PHASE B PASSED: candidate APK scan() on a background thread is OK"
 echo "EMU SCAN TEST PASSED"
 exit 0

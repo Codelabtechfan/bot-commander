@@ -216,4 +216,8 @@ jobs:
           path: |
             emu_scan_logcat.txt
             emu_scan_result.txt
+            emu_scan_repro_v163.txt
+            emu_scan_v163_logcat.txt
+            emu_scan_v163_app_log.txt
+            scan_button.txt
           if-no-files-found: warn

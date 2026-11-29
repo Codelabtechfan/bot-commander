@@ -151,7 +151,18 @@ def scan_bands(timeout=6.0):
     """List nearby Sphero-style devices (XX-1234 names) that are not known droids/robots."""
     from spherov2.adapter.bleak_adapter import BleakAdapter
     out = []
-    for t in BleakAdapter.scan_toys(timeout):
+    def _scan():
+        return list(BleakAdapter.scan_toys(timeout))
+    try:
+        from compat import is_android
+        if is_android():
+            from android_bleak import run_with_app_classloader
+            toys = run_with_app_classloader(_scan)
+        else:
+            toys = _scan()
+    except Exception:
+        toys = _scan()
+    for t in toys:
         n = getattr(t, "name", None) or ""
         if re.match(r"^[A-Z0-9]{2}-[0-9A-F]{4}$", n) and not n.startswith(KNOWN_DROID_PREFIXES):
             out.append(RealBand(t, BleakAdapter))
