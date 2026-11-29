@@ -98,7 +98,9 @@ def _exists(roots, name):
 
 REQUIRED_DEX = (
     "com/github/hbldh/bleak/PythonScanCallback",
+    "com/github/hbldh/bleak/PythonScanCallback$Interface",
     "com/github/hbldh/bleak/PythonBluetoothGattCallback",
+    "com/github/hbldh/bleak/PythonBluetoothGattCallback$Interface",
 )
 
 
@@ -129,7 +131,7 @@ def check_dex(apk):
     if not ok:
         print("FAIL bleak p4android Java helpers are not in classes.dex")
     else:
-        print("OK classes.dex contains PythonScanCallback and PythonBluetoothGattCallback")
+        print("OK classes.dex contains PythonScanCallback, PythonBluetoothGattCallback, and $Interface")
     return ok
 
 

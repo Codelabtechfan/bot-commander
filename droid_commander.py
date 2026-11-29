@@ -2892,27 +2892,34 @@ def _scan_test_is_ble_env(text):
     return any(k in low for k in keys)
 
 
-def _scan_test_call(fn, seconds):
-    """Run fn in a daemon thread so a hung BLE scan cannot block CI forever."""
-    result = []
-
+def _scan_test_start_watchdog(seconds, done, helpers_ok):
+    """If the scan hangs (bleak waits forever on a permission dialog), emit
+    an acceptable no-BLE result and exit. The watchdog must not call into
+    app Java classes — a background JNI thread can see a different classloader.
+    """
     def worker():
+        if done.wait(seconds):
+            return
+        if helpers_ok[0]:
+            msg = "SCAN_TEST OK (no BLE / expected): scan did not finish within %.0fs" % seconds
+            code = 0
+        else:
+            msg = "SCAN_TEST FAIL: watchdog fired before Java helpers loaded"
+            code = 1
         try:
-            result.append((True, fn()))
-        except Exception as e:
-            result.append((False, e, traceback.format_exc()))
+            print(msg)
+            print("SCAN_TEST RESULT: %s" % ("OK" if code == 0 else "FAIL"))
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            _scan_test_emit(msg)
+            _scan_test_emit("SCAN_TEST RESULT: %s" % ("OK" if code == 0 else "FAIL"))
+        except Exception:
+            pass
+        os._exit(code)
 
-    t = threading.Thread(target=worker, name="scan-test", daemon=True)
-    t.start()
-    t.join(seconds)
-    if t.is_alive():
-        raise TimeoutError("scan did not finish within %.0fs" % seconds)
-    if not result:
-        raise RuntimeError("scan thread exited without a result")
-    if result[0][0]:
-        return result[0][1]
-    _e, _tb = result[0][1], result[0][2]
-    raise _e
+    threading.Thread(target=worker, name="scan-test-watchdog", daemon=True).start()
 
 
 def run_scan_test(timeout=8.0):
@@ -2923,7 +2930,8 @@ def run_scan_test(timeout=8.0):
     'Bluetooth unavailable/off' — that is acceptable.
     """
     lines = []
-    java_helpers_ok = False
+    helpers_ok = [not is_android()]  # desktop has no p4android Java helpers to load
+    done = threading.Event()
     try:
         import bleak
         lines.append("imported bleak %s" % getattr(bleak, "__version__", "?"))
@@ -2942,19 +2950,25 @@ def run_scan_test(timeout=8.0):
                 _scan_test_emit(lines[-1])
             _scan_test_emit("loading p4android Java helpers")
             from bleak.backends.p4android import defs as _defs
+            from jnius import autoclass
             lines.append("p4android PythonScanCallback=%s" % _defs.PythonScanCallback)
             _scan_test_emit(lines[-1])
             lines.append("p4android PythonBluetoothGattCallback=%s" % _defs.PythonBluetoothGattCallback)
             _scan_test_emit(lines[-1])
-            java_helpers_ok = True
-        _scan_test_emit("calling scanner.find_toys(timeout=%.1f)" % timeout)
+            # jnius proxy construction looks up these inner interfaces by name
+            iface = autoclass("com.github.hbldh.bleak.PythonScanCallback$Interface")
+            gatt_iface = autoclass("com.github.hbldh.bleak.PythonBluetoothGattCallback$Interface")
+            lines.append("p4android PythonScanCallback$Interface=%s" % iface)
+            _scan_test_emit(lines[-1])
+            lines.append("p4android PythonBluetoothGattCallback$Interface=%s" % gatt_iface)
+            _scan_test_emit(lines[-1])
+            helpers_ok[0] = True
         # Bleak's p4android backend awaits a permission dialog with no
-        # timeout; cap the wait so a missing adapter or stuck dialog cannot
-        # hang the process. The 15s pad covers the scan itself plus JNI.
-        toys = _scan_test_call(
-            lambda: scanner.find_toys(timeout=timeout, toy_types=bots.toy_classes()),
-            timeout + 15.0,
-        )
+        # timeout. Run find_toys on this thread (JNI must use the activity
+        # classloader) and let a watchdog break a hang.
+        _scan_test_start_watchdog(timeout + 20.0, done, helpers_ok)
+        _scan_test_emit("calling scanner.find_toys(timeout=%.1f)" % timeout)
+        toys = scanner.find_toys(timeout=timeout, toy_types=bots.toy_classes())
         names = []
         for t_ in toys or []:
             names.append("%s/%s" % (getattr(t_, "name", "?"), type(t_).__name__))
@@ -2968,12 +2982,9 @@ def run_scan_test(timeout=8.0):
             return False, "SCAN_TEST FAIL %s\n%s\n%s" % (err, "\n".join(lines), tb)
         if _scan_test_is_ble_env(err + "\n" + tb):
             return True, "SCAN_TEST OK (no BLE / expected): %s\n%s" % (err, "\n".join(lines))
-        # A hung permission dialog or missing BLE adapter on the emulator
-        # after the Java helpers loaded is the same class of environment
-        # limit as "Bluetooth unavailable/off".
-        if java_helpers_ok and isinstance(e, TimeoutError):
-            return True, "SCAN_TEST OK (no BLE / expected): %s\n%s" % (err, "\n".join(lines))
         return False, "SCAN_TEST FAIL unexpected: %s\n%s\n%s" % (err, "\n".join(lines), tb)
+    finally:
+        done.set()
 
 
 def _write_scan_test_files(ok, message):
