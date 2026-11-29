@@ -106,7 +106,10 @@ pull_app_log() {
     : > "$dest"
     echo "adb identity: $(adb shell id 2>/dev/null | tr -d '\r')"
     adb shell ls -la /data/user/0/$PKG/files/ /data/data/$PKG/files/ 2>&1 | sed 's/\r$//' | tail -n 40 || true
+    adb shell find /data/user/0/$PKG /data/data/$PKG -name log.txt 2>/dev/null | sed 's/\r$//' || true
     for p in \
+        /data/user/0/$PKG/files/bot-commander/log.txt \
+        /data/data/$PKG/files/bot-commander/log.txt \
         /data/user/0/$PKG/files/log.txt \
         /data/data/$PKG/files/log.txt
     do
