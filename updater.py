@@ -1,9 +1,9 @@
-"""Update checker for Droid Commander. Never touches %APPDATA% save data; only replaces the .exe file."""
+"""Update checker for Bot Commander. Never touches %APPDATA% save data; only replaces the .exe file."""
 import json, ntpath, os, re, subprocess, sys, tempfile, threading, urllib.request
 
-REPO = "Codelabtechfan/droid-commander"
+REPO = "Codelabtechfan/bot-commander"
 API = "https://api.github.com/repos/%s/releases/latest" % REPO
-ASSET = "DroidCommander.exe"
+ASSET = "BotCommander.exe"
 
 
 def parse_version(v):
@@ -15,12 +15,20 @@ def is_newer(remote, local):
     return parse_version(remote) > parse_version(local)
 
 
+PREFERRED_ASSETS = ("BotCommander.exe", "DroidCommander.exe")
+
+
 def pick_asset(assets):
-    """Choose the exe download from a release's asset list."""
+    """Choose the exe download from a release's asset list.
+
+    Prefers BotCommander.exe, then the older DroidCommander.exe name so a
+    v1.4.7 install can still pick the new file if both are ever attached.
+    """
     exes = [a for a in assets or [] if a.get("name", "").lower().endswith(".exe")]
-    for a in exes:
-        if a["name"].lower() == ASSET.lower():
-            return a
+    lower = {a["name"].lower(): a for a in exes}
+    for name in PREFERRED_ASSETS:
+        if name.lower() in lower:
+            return lower[name.lower()]
     return exes[0] if exes else None
 
 
@@ -43,7 +51,7 @@ class Updater:
 
     def _check(self):
         try:
-            req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json", "User-Agent": "DroidCommander"})
+            req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json", "User-Agent": "BotCommander"})
             with urllib.request.urlopen(req, timeout=8) as r:
                 data = json.load(r)
             self.latest = data.get("tag_name", "")
@@ -68,8 +76,8 @@ class Updater:
     def _download(self):
         try:
             exe = os.path.abspath(sys.executable)
-            tmp = os.path.join(tempfile.gettempdir(), "DroidCommander_update_%s.exe" % re.sub(r"[^0-9.]", "", self.latest or "new"))
-            req = urllib.request.Request(self.asset["browser_download_url"], headers={"User-Agent": "DroidCommander"})
+            tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s.exe" % re.sub(r"[^0-9.]", "", self.latest or "new"))
+            req = urllib.request.Request(self.asset["browser_download_url"], headers={"User-Agent": "BotCommander"})
             with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
                 total = int(r.headers.get("Content-Length") or self.asset.get("size") or 0)
                 done = 0
@@ -107,21 +115,22 @@ def clean_env(env=None):
     return env
 
 
-LOG_NAME = "DroidCommanderUpdate.log"
+LOG_NAME = "BotCommanderUpdate.log"
+OLD_LOG_NAME = "DroidCommanderUpdate.log"
 
 
-def log_path():
-    return os.path.join(tempfile.gettempdir(), LOG_NAME)
+def log_path(name=None):
+    return os.path.join(tempfile.gettempdir(), name or LOG_NAME)
 
 
 def write_swap_script(new_exe, target_exe, pids, version="?"):
     """Batch helper. Waits for ALL our processes (PyInstaller onefile runs a bootloader parent + python child),
     then swaps the exe with retries for up to ~60 s. Uses ping for delays because 'timeout' fails without a console.
-    On failure it copies the new exe next to the old one as DroidCommander-new.exe. Logs to %TEMP%."""
+    On failure it copies the new exe next to the old one as BotCommander-new.exe. Logs to %TEMP%."""
     if isinstance(pids, int):
         pids = [pids]
     d = ntpath.dirname(target_exe)
-    fallback = ntpath.join(d, "DroidCommander-new.exe")
+    fallback = ntpath.join(d, "BotCommander-new.exe")
     old = target_exe + ".old"
     lines = ['@echo off', 'setlocal EnableDelayedExpansion', 'set "LOG=%s"' % log_path(),
              'echo START %s>"%%LOG%%"' % version, 'set n=0', ':wait']
@@ -139,30 +148,44 @@ def write_swap_script(new_exe, target_exe, pids, version="?"):
               'for /f "delims==" %%V in (\'set _PYI 2^>nul\') do set "%%V="',
               'for /f "delims==" %%V in (\'set _MEI 2^>nul\') do set "%%V="',
               'set "PYINSTALLER_RESET_ENVIRONMENT=1"', 'cd /d "%s"' % d, 'start "" "%s"' % target_exe, '(goto) 2>nul & del "%~f0"']
-    bat = os.path.join(tempfile.gettempdir(), "droidcommander_update.bat")
+    bat = os.path.join(tempfile.gettempdir(), "botcommander_update.bat")
     with open(bat, "w") as f:
         f.write("\r\n".join(lines) + "\r\n")
     return bat
 
 
 def read_last_result(current_version, path=None):
-    """Called on startup. Returns a message for the user (or None) and removes the log."""
-    path = path or log_path()
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            txt = f.read()
-    except Exception:
+    """Called on startup. Returns a message for the user (or None) and removes the log.
+
+    Also looks for the pre-1.5.0 DroidCommanderUpdate.log so an update from
+    v1.4.7 (which writes that name) is still reported after the rename.
+    """
+    candidates = [path] if path else [log_path(), log_path(OLD_LOG_NAME)]
+    txt = None
+    used = None
+    for p in candidates:
+        if not p:
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            used = p
+            break
+        except Exception:
+            continue
+    if txt is None:
         return None
     try:
-        os.remove(path)
+        os.remove(used)
     except Exception:
         pass
+    path = used
     m = re.search(r"^(OK|FAILED) (\S+)(?: \"(.*)\")?", txt, re.M)
     if not m:
         return "The last update didn't finish. Please try Update now again."
     kind, ver, fb = m.groups()
     if kind == "FAILED":
-        return "Update couldn't replace the app. The new version was saved as %s - run that file instead." % (fb or "DroidCommander-new.exe")
+        return "Update couldn't replace the app. The new version was saved as %s - run that file instead." % (fb or "BotCommander-new.exe")
     if parse_version(ver) != parse_version(current_version):
         return "Update to %s was installed but you're still on v%s. Close all copies of the app and reopen it." % (ver, current_version)
     return "Updated to v%s!" % current_version

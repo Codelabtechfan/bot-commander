@@ -11,6 +11,9 @@ DEFAULTS = {  # action: [label, key, key2, pad_button]
     "dome_left": ["Dome left (R2)", "z", None, None], "dome_right": ["Dome right (R2)", "c", None, None],
     "dome_centre": ["Centre dome (R2)", "v", None, 9],
     "random_emote": ["Random emote", None, None, 7], "deep_sleep": ["Deep Sleep", None, None, None], "fullscreen": ["Toggle fullscreen", "f11", None, None], "pad_switch": ["Pad: change droid", None, None, 6],
+    "led_next": ["Next LED colour", "g", None, None], "led_off": ["LED off", "n", None, None],
+    "matrix_clear": ["Clear display", "b", None, None], "matrix_icon": ["Next matrix icon", "y", None, None],
+    "matrix_text": ["Scroll matrix text", "t", None, None], "sensors": ["Sensors panel", "f8", None, None],
 }
 for i in range(10):
     DEFAULTS["emote%d" % (i + 1)] = ["Emote %d" % (i + 1), str((i + 1) % 10), None, i if i < 4 else None]

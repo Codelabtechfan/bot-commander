@@ -1,17 +1,29 @@
-"""Droid Commander - drive and play with Sphero app-enabled droids (BB-8, BB-9E, R2-D2, R2-Q5).
+"""Bot Commander - drive Sphero app-enabled Star Wars droids (BB-8, BB-9E, R2-D2, R2-Q5)
+and other Sphero robots (BOLT, BOLT+, Mini, SPRK+, Ollie, RVR and BLE Sphero 2.0).
 Unofficial fan tool. Not affiliated with Sphero, Disney or Lucasfilm. Uses no movie assets."""
-import json, math, os, queue, random, sys, threading, time, traceback
+import json, math, os, queue, random, shutil, sys, threading, time, traceback
+import bots
 
-APP = "Droid Commander"
-VERSION = "1.4.7"
-SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")
+APP = "Bot Commander"
+VERSION = "1.5.0"
+APP_FOLDER = "BotCommander"
+OLD_APP_FOLDER = "DroidCommander"
+SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
 ONBOARD_IDLE_MODELS = ("BB9E", "R2D2", "R2Q5")  # spherov2 Animatronic.enable_idle_animations (CID 44)
-PRETTY = {"BB8": "BB-8", "BB9E": "BB-9E", "R2D2": "R2-D2", "R2Q5": "R2-Q5"}
+PRETTY = bots.PRETTY
 
 
 def data_dir():
+    """App save folder. On first launch, copy %APPDATA%\\DroidCommander to BotCommander
+    if the new folder does not already exist. Never deletes the old folder."""
     base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
-    d = os.path.join(base, "DroidCommander")
+    d = os.path.join(base, APP_FOLDER)
+    old = os.path.join(base, OLD_APP_FOLDER)
+    if not os.path.exists(d) and os.path.isdir(old):
+        try:
+            shutil.copytree(old, d)
+        except Exception:
+            pass
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -148,6 +160,13 @@ class MockDroid:
         self.on_collision = None
         self.dome = 0; self.stance = "tripod"
         self.firmware = "demo 1.0"; self.volume = 128; self.distance = 0.0
+        self.sensors = {"accel": {"x": 0, "y": 0, "z": 1}, "gyro": {"pitch": 0, "roll": 0, "yaw": 0},
+                        "imu": {"pitch": 0, "roll": 0, "yaw": 0}, "locator": {"x": 0, "y": 0},
+                        "velocity": {"x": 0, "y": 0}, "compass": 0 if bots.has_compass(model) else None,
+                        "light": 120 if bots.may_have(model, "light") else None,
+                        "ir": None, "color": None, "collision": 0, "battery": 87}
+        self.matrix = None
+        self.led_color = (0, 200, 180)
 
     def connect(self):
         self.connected = True; return True
@@ -169,7 +188,7 @@ class MockDroid:
         self.stance = s; self.calls.append(("stance", s))
 
     def lights(self, rgb):
-        self.calls.append(("led", rgb))
+        self.calls.append(("led", rgb)); self.led_color = tuple(rgb)
 
     def aim(self, arg):
         self.calls.append(("aim", arg))
@@ -186,7 +205,17 @@ class MockDroid:
     def get_battery(self):
         return self.battery
 
+    def matrix_cmd(self, cmd):
+        self.calls.append(("matrix", cmd)); self.matrix = cmd
+
+    def compass_calibrate(self):
+        self.calls.append(("compass", None)); self.sensors["compass"] = 0
+
+    def ir_send(self, channel, intensity=32):
+        self.calls.append(("ir_send", channel, intensity)); self.sensors["ir"] = channel
+
     def simulate_bump(self):
+        self.sensors["collision"] = (self.sensors.get("collision") or 0) + 1
         if self.on_collision:
             self.on_collision()
 
@@ -260,6 +289,9 @@ class RealDroid:
         self.errors = 0
         self.last_error = ""
         self.firmware = None; self.volume = None; self.distance = 0.0
+        self.sensors = {"accel": None, "gyro": None, "imu": None, "locator": None, "velocity": None,
+                        "compass": None, "light": None, "ir": None, "color": None, "collision": 0, "battery": None}
+        self.led_color = (0, 120, 255)
         self._q = queue.Queue()
         self._drive = (0, 0)
         self._sent = None
@@ -344,6 +376,50 @@ class RealDroid:
     def get_battery(self):
         return self.battery
 
+    def matrix_cmd(self, cmd):
+        self._q.put(("matrix", cmd))
+
+    def compass_calibrate(self):
+        self._q.put(("compass", None))
+
+    def ir_send(self, channel, intensity=32):
+        self._q.put(("ir_send", (int(channel), int(intensity))))
+
+    def _ir_msg(self, args, kwargs):
+        ch = None
+        if args:
+            ch = args[-1] if not hasattr(args[-1], "__dict__") else args[0]
+        self.sensors["ir"] = ch if ch is not None else "received"
+
+    def _read_sensors(self):
+        """Poll every supported sensor. Missing hardware returns None and is greyed out in the UI.
+        This only reads; it does not change how the droid drives, emotes or interacts."""
+        api = getattr(self, "api", None)
+        if not api:
+            return
+        def try_get(fn, key):
+            try:
+                self.sensors[key] = fn()
+            except Exception:
+                pass
+        try_get(api.get_acceleration, "accel")
+        try_get(api.get_gyroscope, "gyro")
+        try_get(api.get_orientation, "imu")
+        try_get(api.get_location, "locator")
+        try_get(api.get_velocity, "velocity")
+        if bots.may_have(self.model, "light"):
+            try:
+                self.sensors["light"] = api.get_luminosity_direct() if hasattr(api, "get_luminosity_direct") else api.get_luminosity()
+            except Exception:
+                try_get(api.get_luminosity, "light")
+        if bots.has_compass(self.model):
+            try_get(api.get_compass_direction, "compass")
+        if bots.has_ir(self.model):
+            try_get(api.get_last_ir_message, "ir")
+        if bots.may_have(self.model, "color"):
+            try_get(api.get_color, "color")
+        self.sensors["battery"] = self.battery
+
     # worker ---------------------------------------------------------------
     def _run(self):
         try:
@@ -356,9 +432,19 @@ class RealDroid:
                 self._read_info()
                 self.api, self.Color = api, Color
                 try:
-                    api.register_event(EventType.on_collision, lambda *_: self.on_collision and self.on_collision())
+                    def _on_col(*_):
+                        self.sensors["collision"] = (self.sensors.get("collision") or 0) + 1
+                        if self.on_collision:
+                            self.on_collision()
+                    api.register_event(EventType.on_collision, _on_col)
                     for ev_, k_ in ((EventType.on_freefall, "pickup"), (EventType.on_landing, "putdown"), (EventType.on_gyro_max, "spin")):
                         api.register_event(ev_, (lambda *_, k_=k_: getattr(self, "on_sensor", None) and self.on_sensor(k_)))
+                    if bots.has_ir(self.model):
+                        try:
+                            api.listen_for_ir_message(range(8))
+                            api.register_event(EventType.on_ir_message, lambda *a, **k: self._ir_msg(a, k))
+                        except Exception as e:
+                            log("[%s] IR listen not available: %r" % (self.name, e))
                 except Exception as e:
                     log("collision events unavailable: %r" % e)
                 if self.model in ("R2D2", "R2Q5"):
@@ -385,6 +471,9 @@ class RealDroid:
                     if time.time() - last_batt > 15:
                         last_batt = time.time()
                         self._read_battery()
+                    if time.time() - getattr(self, "_last_sens", 0) > 0.15:
+                        self._last_sens = time.time()
+                        self._read_sensors()
                 self._safe(lambda: api.stop_roll())
         except Exception as e:
             self.error = str(e) or type(e).__name__
@@ -562,7 +651,105 @@ class RealDroid:
                 from spherov2.commands.animatronic import R2LegActions
                 self._safe(lambda: self.toy.perform_leg_action(R2LegActions.TWO_LEGS if arg == "bipod" else R2LegActions.THREE_LEGS), "stance %s" % arg)
         elif kind == "led":
-            self._safe(lambda: api.set_main_led(Color(*arg)), "led")
+            rgb = tuple(arg)
+            self.led_color = rgb
+            col = Color(*rgb)
+            if bots.has_matrix(self.model):
+                # On BOLT the main LED is the matrix; use the front/back aim lights for "LED colour"
+                self._safe(lambda: api.set_front_led(col), "front led")
+                try:
+                    self._safe(lambda: api.set_back_led(col), "back led")
+                except Exception:
+                    self._safe(lambda: api.set_back_led(int(sum(rgb) / 3)), "back led brightness")
+            elif bots.has_body_leds(self.model):
+                self._safe(lambda: api.set_main_led(col), "led")
+                for fn in ("set_front_led", "set_left_led", "set_right_led", "set_left_headlight_led", "set_right_headlight_led"):
+                    if hasattr(api, fn):
+                        self._safe(lambda fn=fn: getattr(api, fn)(col), fn)
+            else:
+                self._safe(lambda: api.set_main_led(col), "led")
+        elif kind == "compass":
+            if hasattr(api, "calibrate_compass"):
+                self._safe(lambda: api.calibrate_compass(), "calibrate compass")
+                try:
+                    self.sensors["compass"] = api.get_compass_direction()
+                except Exception:
+                    pass
+        elif kind == "ir_send":
+            ch, inten = arg
+            if hasattr(api, "send_ir_message"):
+                self._safe(lambda: api.send_ir_message(int(ch), int(inten)), "IR send ch %s" % ch)
+        elif kind == "matrix":
+            self._do_matrix(api, Color, arg)
+
+    def _do_matrix(self, api, Color, cmd):
+        """Send a matrix / display command. Works on the BOLT 8x8 LEDs and on the
+        BOLT+ LCD's official 8x8 matrix emulator."""
+        kind = cmd[0]
+        def C(rgb):
+            return Color(*tuple(int(c) for c in rgb))
+        if kind == "pixel":
+            _k, x, y, rgb = cmd
+            self._safe(lambda: api.set_matrix_pixel(int(x), int(y), C(rgb)), "mx pixel")
+        elif kind == "fill":
+            self._safe(lambda: api.set_matrix_fill(0, 0, 7, 7, C(cmd[1])), "mx fill")
+        elif kind == "clear":
+            self._safe(lambda: api.clear_matrix(), "mx clear")
+        elif kind == "frame":
+            grid = cmd[1]
+            # one-frame animation is much faster than 64 separate pixel writes
+            self._send_matrix_anim(api, Color, [grid], 1, False)
+        elif kind == "anim":
+            payload = cmd[1]
+            pal = [C(c) for c in payload["palette"]]
+            self._safe(lambda: api.register_matrix_animation(payload["frames"], pal, int(payload["fps"]), bool(payload["transition"])), "mx register")
+            # play the animation just registered (latest index). We don't have the id;
+            # spherov2 increments from 0, so play a high guess is wrong. Play 0..n.
+            # After register, __animation_index has been incremented; play last by trying recent ids.
+            for i in range(8, -1, -1):
+                try:
+                    api.play_matrix_animation(i, True)
+                    log("[%s] playing matrix anim %d" % (self.name, i))
+                    break
+                except Exception:
+                    continue
+        elif kind == "scroll":
+            _k, text, rgb, fps = cmd
+            self._safe(lambda: api.scroll_matrix_text(str(text)[:25], C(rgb), int(fps), False), "mx scroll")
+        elif kind == "char":
+            _k, ch, rgb = cmd
+            self._safe(lambda: api.set_matrix_character(str(ch)[:1], C(rgb)), "mx char")
+
+    def _send_matrix_anim(self, api, Color, grids, fps, transition):
+        import matrix as mxmod
+        # temporarily build a payload from raw RGB grids
+        pal = [(0, 0, 0)]
+        frames = []
+        for fr in grids:
+            out = []
+            for row in fr:
+                ridx = []
+                for px in row:
+                    px = tuple(px)
+                    if px not in pal:
+                        if len(pal) >= 16:
+                            # nearest
+                            def d(c, px=px):
+                                return (c[0]-px[0])**2+(c[1]-px[1])**2+(c[2]-px[2])**2
+                            px = min(pal, key=d)
+                        else:
+                            pal.append(px)
+                    ridx.append(pal.index(px) if px in pal else 0)
+                out.append(ridx)
+            frames.append(out)
+        cols = [Color(*c) for c in pal]
+        self._safe(lambda: api.register_matrix_animation(frames, cols, int(fps), bool(transition)), "mx frame")
+        for i in range(8, -1, -1):
+            try:
+                api.play_matrix_animation(i, False)
+                break
+            except Exception:
+                continue
 
     def _bb8_emote(self, n):
         api, C = self.api, self.Color
@@ -595,16 +782,14 @@ class RealDroid:
 
 
 def scan(timeout=10.0):
-    """Return list of supported toys nearby."""
+    """Return list of supported droids and Sphero robots nearby."""
     from spherov2 import scanner
-    from spherov2.toy.bb8 import BB8
-    from spherov2.toy.bb9e import BB9E
-    from spherov2.toy.r2d2 import R2D2
-    from spherov2.toy.r2q5 import R2Q5
+    types = bots.toy_classes()
     log("scan start (%.0fs)" % timeout)
-    toys = scanner.find_toys(timeout=timeout, toy_types=[BB8, BB9E, R2D2, R2Q5])
+    toys = scanner.find_toys(timeout=timeout, toy_types=types)
     log("scan found: %s" % [(getattr(t, "name", "?"), type(t).__name__) for t in toys])
-    return [t for t in toys if type(t).__name__ in SUPPORTED]
+    names = set(bots.ALL_MODELS)
+    return [t for t in toys if type(t).__name__ in names]
 
 
 # ---------------------------------------------------------------- brain (personality + controls logic, GUI independent)
@@ -631,6 +816,9 @@ class Brain:
         self.auto = None  # active autopilot (Patrol/Path/Playback)
         self.recorder = modes.Recorder()
         self.path_points = []
+        self.panel = "drive"  # sphero-only: drive / lights / sensors
+        if not bots.is_star_wars(droid.model):
+            self.p.droid_on = False  # no droid-to-droid / multi-bot pairing for Sphero robots
 
     def say(self, text):
         self.events.append((time.time(), text)); self.events = self.events[-6:]
@@ -799,7 +987,7 @@ class DroidInteractions:
 
     def update(self, brains):
         now = time.time()
-        active = [b for b in brains if b.p.droid_on]
+        active = [b for b in brains if b.p.droid_on and bots.is_star_wars(b.d.model)]
         ids = {id(b) for b in active}
         due = [q for q in self.queue if q[0] <= now and id(q[1]) in ids]
         self.queue = [q for q in self.queue if q[0] > now and id(q[1]) in ids]
@@ -839,7 +1027,7 @@ class DroidInteractions:
 # ---------------------------------------------------------------- GUI
 def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
     import pygame
-    import modes, band as bandmod, updater as updmod, keybinds as kbmod
+    import modes, band as bandmod, updater as updmod, keybinds as kbmod, matrix as mxmod, robot_ui as rui
     pygame.init()
     pygame.joystick.init()
     W, H = 1180, 720
@@ -885,10 +1073,11 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             try: sounds[n].play()
             except Exception: pass
     bs_ = {"band": None, "found": [], "tab": "Control", "game": None, "hunt": None, "drive_until": 0, "drive_off": 0,
-           "last_g": "", "last_g_t": 0, "msg": "", "ping_t": 0, "scanning": False}
+           "last_g": "", "last_g_t": 0, "msg": "", "ping_t": 0, "scanning": False, "target_id": "selected"}
     cubes = bandmod.CubeCollection(os.path.join(data_dir(), "data_cubes.json"))
-    state = {"found": [], "scanning": False, "status": "Press SCAN to look for droids", "brains": [],
-             "active": 0, "connecting": 0, "upd_msg": upd_msg, "max": 160, "heading": {}, "busy_addrs": set()}
+    state = {"found": [], "scanning": False, "status": "Press SCAN to look for droids and robots", "brains": [],
+             "active": 0, "connecting": 0, "upd_msg": upd_msg, "max": 160, "heading": {}, "busy_addrs": set(),
+             "show_sensors": False, "mx": {}}
     joys = {}      # instance_id -> joystick
     joy_map = {}   # instance_id -> brain index offset (which droid this pad drives)
 
@@ -903,18 +1092,21 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         return bs[state["active"]]
 
     def do_scan():
-        state["scanning"] = True; state["status"] = "Scanning... keep your droids close and awake"
+        state["scanning"] = True; state["status"] = "Scanning... keep your droids and robots close and awake"
         def w():
             try:
                 found = scan()
                 state["found"] = found
-                state["status"] = ("Found %d droid(s). Click each one to connect." % len(found)) if found else "No droids found. Is Bluetooth on and the droid awake (off its charger)?"
+                state["status"] = ("Found %d bot(s). Click each one to connect." % len(found)) if found else "Nothing found. Is Bluetooth on, and is the droid or robot awake (off its charger)?"
             except Exception as e:
                 log(traceback.format_exc()); state["status"] = "Scan failed: %s" % e
             state["scanning"] = False
         threading.Thread(target=w, daemon=True).start()
 
     def do_connect(droid, key=None):
+        if not bots.is_star_wars(droid.model) and any(not bots.is_star_wars(x.d.model) for x in brains()):
+            state["status"] = "Only one Sphero robot can be connected at a time. Disconnect it first."
+            return
         state["connecting"] += 1; state["status"] = "Connecting to %s..." % droid.name
         if key:
             state["busy_addrs"].add(key)
@@ -928,10 +1120,10 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             if ok:
                 b = Brain(droid); b.greet(); b.key = key
                 brains().append(b); state["active"] = len(brains()) - 1
-                state["status"] = "Connected to %s (%s). %d droid(s) online." % (droid.name, PRETTY.get(droid.model, droid.model), len(brains()))
+                state["status"] = "Connected to %s (%s). %d bot(s) online." % (droid.name, PRETTY.get(droid.model, droid.model), len(brains()))
             else:
                 state["busy_addrs"].discard(key)
-                state["status"] = "Could not connect to %s. Turn the droid off and on, then reconnect (SCAN again). Also close the Sphero phone app and move closer. (%s)" % (droid.name, (getattr(droid, "error", None) or "timed out")[:40])
+                state["status"] = "Could not connect to %s. Turn it off and on, then reconnect (SCAN again). Also close the Sphero phone app and move closer. (%s)" % (droid.name, (getattr(droid, "error", None) or "timed out")[:40])
                 log("connect gave up: %s" % droid.name)
             state["connecting"] -= 1
         threading.Thread(target=w, daemon=True).start()
@@ -958,11 +1150,26 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         state["busy_addrs"].discard(getattr(b, "key", None))
         state["status"] = "Disconnected %s. Its memory was saved." % b.d.name
 
+    def n_droids():
+        return sum(1 for x in brains() if bots.is_star_wars(x.d.model))
+
+    def has_sphero():
+        return any(not bots.is_star_wars(x.d.model) for x in brains())
+
     def demo_add():
         models = ["R2D2", "BB8", "BB9E", "R2Q5"]
-        n = len(brains())
+        n = n_droids()
         m = models[n % 4]
-        do_connect(MockDroid(m, "Demo %s" % PRETTY[m]), key="demo%d" % n)
+        do_connect(MockDroid(m, "Demo %s" % PRETTY[m]), key="demodroid%d" % n)
+
+    def demo_add_robot():
+        if has_sphero():
+            state["status"] = "Only one Sphero robot can be connected at a time."
+            return
+        # Cycle a few types so the different screens can be tried without hardware
+        models = ["BOLT", "BOLTPlus", "Mini", "RVR", "Sprk2", "Ollie"]
+        m = models[int(time.time()) % len(models)]
+        do_connect(MockDroid(m, "Demo %s" % PRETTY.get(m, m)), key="demorobot")
 
     if demo:
         for _ in range(demo_count):
@@ -1032,6 +1239,61 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         bs_["game"] = bandmod.ReflexTrainer() if t == "Reflex" else bandmod.DuelTrainer() if t == "Duel" else None
         bs_["hunt"] = bandmod.CubeHunt(cubes) if t == "Data Cubes" else None
 
+    def editor_for(brain):
+        mid = id(brain)
+        if mid not in state["mx"]:
+            spec = bots.display_spec(brain.d.model) or {}
+            state["mx"][mid] = mxmod.MatrixEditor(data_dir(), size=spec.get("width") or 8, style=spec.get("style") or "leds")
+        return state["mx"][mid]
+
+    def apply_led(brain, rgb, label=None):
+        brain.d.lights(tuple(rgb))
+        brain.say((label or "LED") + ": %s" % (rgb,))
+
+    def flush_matrix(brain):
+        ed = state["mx"].get(id(brain))
+        if not ed or not hasattr(brain.d, "matrix_cmd"):
+            return
+        for cmd in ed.pop_pending():
+            brain.d.matrix_cmd(cmd)
+
+    def band_drive_brain():
+        """Force Band target. Default is the selected bot (unchanged droid path)."""
+        tid = bs_.get("target_id", "selected")
+        if tid != "selected":
+            for x in brains():
+                if id(x) == tid:
+                    return x
+        return active()
+
+    def handle_bot_action(brain, act):
+        """LED / matrix / sensors keybinds and pad mappings. Safe no-ops on models that lack a display."""
+        if not brain or not act:
+            return False
+        if act == "sensors":
+            state["show_sensors"] = not state.get("show_sensors")
+            return True
+        if act == "led_next":
+            cur = getattr(brain.d, "led_color", (0, 200, 180))
+            apply_led(brain, bots.next_led_color(cur), "LED")
+            return True
+        if act == "led_off":
+            apply_led(brain, (0, 0, 0), "LED off")
+            return True
+        if act == "matrix_clear":
+            if bots.has_matrix(brain.d.model):
+                editor_for(brain).clear(); flush_matrix(brain); brain.say("Display cleared")
+            return True
+        if act == "matrix_icon":
+            if bots.has_matrix(brain.d.model):
+                name = editor_for(brain).apply_icon(); flush_matrix(brain); brain.say("Icon: " + name)
+            return True
+        if act == "matrix_text":
+            if bots.has_matrix(brain.d.model):
+                txt = editor_for(brain).scroll_text(); flush_matrix(brain); brain.say("Scrolling: " + txt)
+            return True
+        return False
+
     def draw_band():
         now = time.time()
         text("Force Band", (346, 106), FB, (255, 170, 70))
@@ -1057,12 +1319,22 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         y0 = 336
         tab = bs_["tab"]
         if tab == "Control":
-            tgt = active()
+            tgt = band_drive_brain()
             for i, s_ in enumerate(["Push = drive forward     Pull = drive backward",
                                     "Left / Right = turn and go     Stop = stop", "Up = cheer (emote)",
-                                    "Controls the selected droid: %s" % (tgt.d.name if tgt else "none connected"),
-                                    "", "Tip: if a gesture is missed, use a quicker,", "bigger flick."]):
-                text(s_, (346, y0 + i * 24), F if i < 4 else FS, TXT if i < 4 else DIM)
+                                    "Band target: %s" % (tgt.d.name if tgt else "none connected"),
+                                    "Pick a target below. 'Selected' is the one in the list (droids work as before).",
+                                    "Tip: if a gesture is missed, use a quicker, bigger flick."]):
+                text(s_, (346, y0 + i * 22), F if i < 4 else FS, TXT if i < 4 else DIM)
+            # Target picker: Selected (default, unchanged droid path) plus every connected bot
+            opts = [("selected", "Selected")]
+            for x in brains():
+                opts.append((id(x), x.d.name[:12]))
+            for i, (tid, lab) in enumerate(opts[:6]):
+                sel = bs_.get("target_id", "selected") == tid
+                button((346 + i * 80, y0 + 140, 76, 26), ("> " if sel else "") + lab,
+                       (lambda tid=tid: bs_.__setitem__("target_id", tid)),
+                       col=(0, 196, 180) if sel else (90, 110, 150), f=FS)
         elif tab == "Data Cubes":
             h = bs_["hunt"]
             n = len(cubes.found)
@@ -1159,8 +1431,8 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         button((690, 104, 140, 30), "Reset defaults", kb.reset, col=(255, 130, 130), f=FS)
         bad = kb.conflicts()
         for i, a in enumerate(kbmod.ORDER):
-            col_, row = i // 20, i % 20
-            x, y = 346 + col_ * 255, 158 + row * 26
+            col_, row = i // 22, i % 22
+            x, y = 346 + col_ * 255, 158 + row * 24
             text(kb.label(a)[:17], (x, y + 5), FS, (255, 110, 110) if a in bad else TXT)
             kname = " / ".join(kb.keys(a)) or "-"
             p_ = kb.b[a]["pad"]
@@ -1203,6 +1475,17 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 if kind == "pad":
                     kb.set_pad(act, ev.button)
             elif ev.type == pygame.KEYDOWN:
+                ed_focus = state.get("text_focus")
+                if ed_focus is not None:
+                    if ev.key == pygame.K_ESCAPE:
+                        ed_focus.focus_text = False; state["text_focus"] = None
+                    elif ev.key == pygame.K_BACKSPACE:
+                        ed_focus.text = (ed_focus.text or "")[:-1]
+                    elif ev.key == pygame.K_RETURN:
+                        ed_focus.scroll_text(); flush_matrix(b); ed_focus.focus_text = False; state["text_focus"] = None
+                    elif ev.unicode and ev.unicode.isprintable():
+                        ed_focus.text = ((ed_focus.text or "") + ev.unicode)[:25]
+                    continue
                 act = kb.action_for_key(pygame.key.name(ev.key))
                 if act == "fullscreen":
                     set_display("Windowed" if dset.display == "Fullscreen" else "Fullscreen"); continue
@@ -1210,24 +1493,33 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     if bs_["band"] and isinstance(bs_["band"], bandmod.DemoBand):
                         bs_["band"].events.append(act[5:])
                 elif b and act:
-                    tbl = emote_table(b.d.model)
-                    if act == "next_droid": state["active"] += 1
-                    elif act.startswith("emote") and int(act[5:]) - 1 < len(tbl):
-                        lab = tbl[int(act[5:]) - 1][0]; b.user_expression(lab)
-                    elif act == "random_emote": lab = random.choice(tbl)[0]; b.emote(lab); b.say("Emote: " + lab)
-                    elif act == "pat": b.pet()
-                    elif act == "poke": b.poke()
-                    elif act == "stance": b.toggle_stance()
-                    elif act == "dome_left": b.turn_dome(-30)
-                    elif act == "dome_right": b.turn_dome(30)
-                    elif act == "dome_centre": b.centre_dome()
-                    elif act == "speed_down": state["max"] = max(40, state["max"] - 20)
-                    elif act == "speed_up": state["max"] = min(255, state["max"] + 20)
-                    elif act == "disconnect": disconnect(b)
-                    elif act == "deep_sleep": ask_sleep(b)
-                    elif act == "aim": aim_toggle(b)
-                if b and ev.key in (pygame.K_F1, pygame.K_F2, pygame.K_F3, pygame.K_F4):
-                    i = [pygame.K_F1, pygame.K_F2, pygame.K_F3, pygame.K_F4].index(ev.key)
+                    if handle_bot_action(b, act):
+                        pass
+                    else:
+                        tbl = emote_table(b.d.model)
+                        if act == "next_droid": state["active"] += 1
+                        elif act.startswith("emote") and int(act[5:]) - 1 < len(tbl):
+                            # On Sphero robots, number keys also cycle LED colours / icons
+                            if not bots.is_star_wars(b.d.model):
+                                cols = [c for _n, c in bots.LED_COLORS]
+                                apply_led(b, cols[(int(act[5:]) - 1) % len(cols)], "LED")
+                            else:
+                                lab = tbl[int(act[5:]) - 1][0]; b.user_expression(lab)
+                        elif act == "random_emote": lab = random.choice(tbl)[0]; b.emote(lab); b.say("Emote: " + lab)
+                        elif act == "pat": b.pet()
+                        elif act == "poke": b.poke()
+                        elif act == "stance": b.toggle_stance()
+                        elif act == "dome_left": b.turn_dome(-30)
+                        elif act == "dome_right": b.turn_dome(30)
+                        elif act == "dome_centre": b.centre_dome()
+                        elif act == "speed_down": state["max"] = max(40, state["max"] - 20)
+                        elif act == "speed_up": state["max"] = min(255, state["max"] + 20)
+                        elif act == "disconnect": disconnect(b)
+                        elif act == "deep_sleep": ask_sleep(b)
+                        elif act == "aim": aim_toggle(b)
+                if b and ev.key in (pygame.K_F1, pygame.K_F2, pygame.K_F3, pygame.K_F4, pygame.K_F5):
+                    keys_f = [pygame.K_F1, pygame.K_F2, pygame.K_F3, pygame.K_F4, pygame.K_F5]
+                    i = keys_f.index(ev.key)
                     if i < len(brains()):
                         state["active"] = i
             elif ev.type == pygame.JOYBUTTONDOWN and brains():
@@ -1237,10 +1529,19 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 pb = pad_target(ev.instance_id)
                 if not pb or not act:
                     continue
-                tbl = emote_table(pb.d.model)
-                if act.startswith("emote") and int(act[5:]) - 1 < len(tbl):
-                    lab = tbl[int(act[5:]) - 1][0]; pb.user_expression(lab)
-                elif act == "random_emote": lab = random.choice(tbl)[0]; pb.emote(lab); pb.say("Emote: " + lab)
+                if handle_bot_action(pb, act):
+                    pass
+                elif act.startswith("emote"):
+                    tbl = emote_table(pb.d.model)
+                    if int(act[5:]) - 1 < len(tbl):
+                        if not bots.is_star_wars(pb.d.model):
+                            cols = [c for _n, c in bots.LED_COLORS]
+                            apply_led(pb, cols[(int(act[5:]) - 1) % len(cols)], "LED")
+                        else:
+                            lab = tbl[int(act[5:]) - 1][0]; pb.user_expression(lab)
+                elif act == "random_emote":
+                    tbl = emote_table(pb.d.model)
+                    lab = random.choice(tbl)[0]; pb.emote(lab); pb.say("Emote: " + lab)
                 elif act == "pat": pb.pet()
                 elif act == "poke": pb.poke()
                 elif act == "stance": pb.toggle_stance()
@@ -1269,17 +1570,25 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     pb.turn_dome(15 if j.get_axis(2) > 0 else -15)
             except Exception:
                 pass
-        if b and now < bs_["drive_until"] and not drive[id(b)][2]:
-            drive[id(b)] = [(state["heading"].get(id(b), 0) + bs_["drive_off"]) % 360, state["max"], False]
+        db = bs_.get("drive_brain") or b
+        if db and now < bs_["drive_until"] and not drive[id(db)][2]:
+            drive[id(db)] = [(state["heading"].get(id(db), 0) + bs_["drive_off"]) % 360, state["max"], False]
         # on-screen drive pad / hold buttons / dome slider (mouse)
         mdown = pygame.mouse.get_pressed()[0]
         mp = mpos()
-        on_drive = b and state.get("page", "droid") == "droid" and b.mode == "Drive" and not state.get("settings_for") and not state.get("confirm_sleep")
-        state["hold_boost"] = bool(on_drive and mdown and HOLD_BOOST.collidepoint(mp)) or (b is not None and kb.pressed("boost", pygame.key.get_pressed(), pygame.key.key_code))
-        state["hold_reverse"] = bool(on_drive and mdown and HOLD_REV.collidepoint(mp)) or (b is not None and kb.pressed("reverse", pygame.key.get_pressed(), pygame.key.key_code))
-        if on_drive and mdown and (state.get("pad_drag") or math.hypot(mp[0] - PAD_C[0], mp[1] - PAD_C[1]) < PAD_R):
+        pad_c = state.get("pad_c") or PAD_C
+        pad_r = state.get("pad_r") or PAD_R
+        sphero_drive = b and not bots.is_star_wars(b.d.model) and getattr(b, "panel", "drive") == "drive"
+        on_drive = (b and state.get("page", "droid") == "droid" and b.mode == "Drive"
+                    and not state.get("settings_for") and not state.get("confirm_sleep") and not state.get("show_sensors")
+                    and (bots.is_star_wars(b.d.model) or sphero_drive) and pad_c)
+        hold_boost_r = (state.get("_hold_rects") or {}).get("boost") or HOLD_BOOST
+        hold_rev_r = (state.get("_hold_rects") or {}).get("reverse") or HOLD_REV
+        state["hold_boost"] = bool(on_drive and mdown and hold_boost_r.collidepoint(mp)) or (b is not None and kb.pressed("boost", pygame.key.get_pressed(), pygame.key.key_code))
+        state["hold_reverse"] = bool(on_drive and mdown and hold_rev_r.collidepoint(mp)) or (b is not None and kb.pressed("reverse", pygame.key.get_pressed(), pygame.key.key_code))
+        if on_drive and mdown and (state.get("pad_drag") or math.hypot(mp[0] - pad_c[0], mp[1] - pad_c[1]) < pad_r):
             state["pad_drag"] = True
-            vx, vy = (mp[0] - PAD_C[0]) / PAD_R, (mp[1] - PAD_C[1]) / PAD_R
+            vx, vy = (mp[0] - pad_c[0]) / pad_r, (mp[1] - pad_c[1]) / pad_r
             mag = math.hypot(vx, vy)
             if mag > 1:
                 vx, vy, mag = vx / mag, vy / mag, 1
@@ -1289,6 +1598,16 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                                 mag * state["max"] * (1.5 if state["hold_boost"] else 1), True]
         else:
             state["pad_drag"] = False; state["pad_vec"] = (0, 0)
+        hit = state.get("mx_hit")
+        if hit and (mdown or pygame.mouse.get_pressed()[2]) and not state.get("settings_for"):
+            ox, oy = hit["origin"]; cell = hit["cell"]; panx, pany = hit["pan"]
+            if ox <= mp[0] < ox + hit["vis"] * cell and oy <= mp[1] < oy + hit["vis"] * cell:
+                gx = int((mp[0] - ox) / cell) + panx
+                gy = int((mp[1] - oy) / cell) + pany
+                hit["ed"].set_pixel(gx, gy, erase=pygame.mouse.get_pressed()[2])
+                flush_matrix(hit["b"])
+        if mdown is False:
+            pass
         if on_drive and mdown and b.d.model in ("R2D2", "R2Q5") and DOME_SLIDER.inflate(0, 20).collidepoint(mp) and frame % 4 == 0:
             tgt = int(-160 + (mp[0] - DOME_SLIDER.x) / DOME_SLIDER.w * 340)
             b.turn_dome(tgt - b.dome)
@@ -1334,18 +1653,20 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         for g in gests:
             bs_["last_g"], bs_["last_g_t"] = g, now
             sfx("swoosh")
-        if bs_["tab"] == "Control" and b and gests:
+        bb = band_drive_brain() if bs_["tab"] == "Control" else None
+        if bs_["tab"] == "Control" and bb and gests:
             g = gests[-1]
             if g in ("push", "pull", "left", "right"):
                 bs_["drive_off"] = {"push": 0, "pull": 180, "left": -90, "right": 90}[g]
                 if g in ("left", "right"):
-                    state["heading"][id(b)] = (state["heading"].get(id(b), 0) + bs_["drive_off"]) % 360; bs_["drive_off"] = 0
+                    state["heading"][id(bb)] = (state["heading"].get(id(bb), 0) + bs_["drive_off"]) % 360; bs_["drive_off"] = 0
                 bs_["drive_until"] = now + 1.5
-                if b.auto: b.set_mode("Drive")
+                bs_["drive_brain"] = bb
+                if bb.auto: bb.set_mode("Drive")
             elif g == "stop":
-                bs_["drive_until"] = 0; b.say("Band: stop!")
+                bs_["drive_until"] = 0; bb.say("Band: stop!")
             elif g == "up":
-                lab = pick(b.d.model, "fast"); b.emote(lab); b.say("Band lifts %s's spirits: %s" % (b.d.name, lab))
+                lab = pick(bb.d.model, "fast"); bb.emote(lab); bb.say("Band lifts %s's spirits: %s" % (bb.d.name, lab))
         if bs_["tab"] == "Data Cubes" and bs_["hunt"]:
             hb = bs_["band"]
             if hb and type(hb) is not bandmod.DemoBand:
@@ -1374,13 +1695,14 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         # ---- draw
         buttons.clear()
         screen.fill(BG)
-        text(APP, (24, 14), FB, ACC); text("v%s  - unofficial fan app for BB-8, BB-9E, R2-D2, R2-Q5" % VERSION, (24, 44), FS, DIM)
+        text(APP, (24, 14), FB, ACC); text("v%s  - unofficial fan app for Sphero droids and robots" % VERSION, (24, 44), FS, DIM)
         # left: connect + droid roster
         pygame.draw.rect(screen, PANEL, (16, 70, 300, 634), border_radius=12)
         text("Connect", (32, 80), FB)
-        button((32, 118, 130, 38), "Scanning..." if state["scanning"] else "SCAN", do_scan, enabled=not state["scanning"])
-        button((172, 118, 130, 38), "+ Demo droid", demo_add, col=(150, 120, 255), enabled=len(brains()) < 4, f=FS)
-        y = 166
+        button((32, 118, 86, 34), "Scanning..." if state["scanning"] else "SCAN", do_scan, enabled=not state["scanning"], f=FS)
+        button((122, 118, 92, 34), "+ Demo droid", demo_add, col=(150, 120, 255), enabled=n_droids() < 4, f=FS)
+        button((218, 118, 84, 34), "+ Demo robot", demo_add_robot, col=(0, 170, 150), enabled=not has_sphero(), f=FS)
+        y = 160
         for t in state["found"][:5]:
             m = type(t).__name__
             key = getattr(t, "address", None) or str(id(t))
@@ -1389,14 +1711,16 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 continue
             button((32, y, 270, 34), "Connect %s (%s)" % (nm, PRETTY.get(m, m)), (lambda t=t, key=key: do_connect(RealDroid(t), key)), col=(0, 200, 140), f=FS)
             y += 40
-        text("My droids (%d)" % len(brains()), (32, max(y + 6, 300)), F)
+        text("My bots (%d)" % len(brains()), (32, max(y + 6, 280)), F)
         y = max(y + 34, 328)
         for i, x in enumerate(brains()):
             sel = x is b
             r = pygame.Rect(32, y, 270, 82)
-            pygame.draw.rect(screen, (45, 70, 110) if sel else (40, 46, 66), r, border_radius=10)
+            is_sw = bots.is_star_wars(x.d.model)
+            pygame.draw.rect(screen, ((45, 70, 110) if sel else (40, 46, 66)) if is_sw else ((20, 60, 64) if sel else (24, 40, 44)), r, border_radius=10)
             if sel:
-                pygame.draw.rect(screen, ACC, r, 2, border_radius=10)
+                pygame.draw.rect(screen, ACC if is_sw else (0, 196, 180), r, 2, border_radius=10)
+            bots.draw_icon(screen, pygame, x.d.model, r.right - 78, y + 8, 22)
             button((r.right - 40, y + 6, 32, 26), "⚙" if False else "Set", (lambda x=x: state.__setitem__("settings_for", x)), col=(160, 160, 255), f=FS)
             buttons.append((r, (lambda i=i: state.__setitem__("active", i))))
             pads = [str(n + 1) for n, iid in enumerate(sorted(joys)) if pad_target(iid) is x]
@@ -1407,7 +1731,7 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             text("%s" % ("%d%%" % bt if bt is not None else "?"), (250, y + 50), FS, DIM)
             y += 90
         bl = "Force Band" + ("  [on]" if bs_["band"] else "")
-        button((32, 640, 270, 32), ("< Back to droids" if state.get("page") == "band" else bl), lambda: state.__setitem__("page", "droid" if state.get("page") == "band" else "band"), col=(255, 160, 60), f=FS)
+        button((32, 640, 270, 32), ("< Back to bots" if state.get("page") == "band" else bl), lambda: state.__setitem__("page", "droid" if state.get("page") == "band" else "band"), col=(255, 160, 60), f=FS)
         text("Controllers: %d   connecting: %d" % (len(joys), state["connecting"]), (32, 682), FS, DIM)
 
         # middle: active droid
@@ -1419,7 +1743,17 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             draw_keys()
         elif state.get("page") == "band":
             draw_band()
+        elif b and not bots.is_star_wars(b.d.model):
+            state["mx_hit"] = None
+            def _ui():
+                return {"b": b, "pygame": pygame, "screen": screen, "button": button, "text": text, "bar": bar,
+                        "F": F, "FB": FB, "FS": FS, "panel": getattr(b, "panel", "drive"), "state": state,
+                        "disconnect": disconnect, "ask_sleep": ask_sleep, "aim_toggle": aim_toggle,
+                        "apply_led": apply_led, "editor_for": editor_for, "flush_matrix": flush_matrix,
+                        "CANVAS": CANVAS, "buttons": buttons}
+            rui.draw(_ui())
         elif b:
+            state["pad_c"] = PAD_C; state["pad_r"] = PAD_R; state["mx_hit"] = None
             p = b.p
             text("%s  -  %s" % (b.d.name, PRETTY.get(b.d.model, b.d.model)), (346, 106), FB)
             text("Firmware %s   Battery %s" % (getattr(b.d, "firmware", None) or "?", getattr(b.d, "battery_label", None) or (("%d%%" % b.d.get_battery()) if b.d.get_battery() is not None else "checking...")), (346, 142), F, DIM)
@@ -1469,8 +1803,8 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 text("emotes now and then. Any key/stick stops it.", (346, 358), FS)
                 running_p = b.auto is not None
                 button((346, 390, 160, 34), "Stop patrol" if running_p else "Start patrol", (lambda b=b: b.set_mode("Drive") if b.auto else b.set_mode("Patrol")), col=(255, 130, 130) if running_p else (0, 200, 140))
-                button((516, 390, 160, 34), "Patrol ALL", (lambda: [x.set_mode("Patrol") for x in brains()]), col=(0, 200, 140))
-                button((346, 432, 160, 34), "Stop ALL", (lambda: [x.set_mode("Drive") for x in brains()]), col=(255, 130, 130))
+                button((516, 390, 160, 34), "Patrol ALL", (lambda: [x.set_mode("Patrol") for x in brains() if bots.is_star_wars(x.d.model)]), col=(0, 200, 140))
+                button((346, 432, 160, 34), "Stop ALL", (lambda: [x.set_mode("Drive") for x in brains() if bots.is_star_wars(x.d.model)]), col=(255, 130, 130))
                 text("Phase: %s" % (getattr(b.auto, "phase", "-") if b.auto else "stopped"), (346, 480), F, DIM)
             elif b.mode == "Path":
                 text("Draw a path (start = droid, up = droid's forward):", (346, 340), FS)
@@ -1524,10 +1858,10 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             for t0, s in evs:
                 text(s, (346, yy), FS, TXT if now - t0 < 6 else DIM); yy += 18
         else:
-            text("No droid connected.", (346, 110), FB, DIM)
-            for i, s in enumerate(["1. Turn on Bluetooth in Windows settings.", "2. Take the droids off their chargers and wake them",
-                                   "   (pick them up / give them a shake).", "3. Keep them close to the PC and press SCAN.",
-                                   "4. Click each droid to connect (up to 4).", "", "Tip: press + Demo droid to try it with no droids."]):
+            text("No bot connected.", (346, 110), FB, DIM)
+            for i, s in enumerate(["1. Turn on Bluetooth in Windows settings.", "2. Wake your droid or Sphero robot (off the charger).",
+                                   "3. Keep it close to the PC and press SCAN.", "4. Click it to connect. Up to 4 droids, plus one Sphero robot.",
+                                   "", "Tip: + Demo droid tries the Star Wars screens.", "        + Demo robot tries a Sphero robot screen (BOLT, Mini...)."]):
                 text(s, (346, 160 + i * 26))
         pygame.draw.rect(screen, PANEL, (864, 70, 300, 634), border_radius=12)
         text("Controls", (880, 80), FB)
@@ -1544,7 +1878,7 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             pygame.draw.rect(screen, (40, 120, 70), r_, border_radius=10)
             if st == "available":
                 text("Update available: %s!" % upd.latest, (344, 14), F)
-                text("Your droids' memories and saves are kept.", (344, 38), FS, (210, 240, 220))
+                text("Your bots' memories and saves are kept.", (344, 38), FS, (210, 240, 220))
                 button((680, 18, 90, 36), "Update now", upd.update_now, col=(0, 220, 120), f=FS)
                 button((776, 18, 64, 36), "Later", lambda: setattr(upd, "dismissed", True), col=(180, 180, 180), f=FS)
             elif st == "downloading":
@@ -1570,6 +1904,14 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 line += w_ + " "
             text(line, (344, ly), FS)
             button((776, 18, 64, 36), "OK", lambda: state.__setitem__("upd_msg", None), col=(180, 180, 180), f=FS)
+        if state.get("show_sensors") and b:
+            def _ui():
+                return {"b": b, "pygame": pygame, "screen": screen, "button": button, "text": text, "bar": bar,
+                        "F": F, "FB": FB, "FS": FS, "panel": "sensors", "state": state,
+                        "disconnect": disconnect, "ask_sleep": ask_sleep, "aim_toggle": aim_toggle,
+                        "apply_led": apply_led, "editor_for": editor_for, "flush_matrix": flush_matrix,
+                        "CANVAS": CANVAS, "buttons": buttons}
+            rui.draw_sensors_overlay(_ui(), b)
         sf = state.get("settings_for")
         if sf:
             if sf not in brains():
@@ -1588,8 +1930,11 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 def all_off(sf=sf):
                     v = not (sf.p.human_on or sf.p.droid_on)
                     sf.p.human_on = sf.p.droid_on = v; sf.p.save()
-                rows = [("Human interactions", "Reacts to being picked up, put down, nudged, spun", "human_on"),
-                        ("Droid interactions", "Reacts to your other connected droids", "droid_on")]
+                rows = [("Human interactions", "Reacts to being picked up, put down, nudged, spun", "human_on")]
+                if bots.is_star_wars(sf.d.model):
+                    rows.append(("Droid interactions", "Reacts to your other connected droids", "droid_on"))
+                else:
+                    text("Sphero robots don't use droid-to-droid pairing. Only one can be connected.", (360, 330), FS, DIM)
                 for i, (lab, sub, attr) in enumerate(rows):
                     yy = 276 + i * 56
                     text(lab, (360, yy), F); text(sub, (360, yy + 24), FS, DIM)
@@ -1699,8 +2044,10 @@ def selftest():
         import bleak, spherov2  # noqa
         from spherov2.toy.bb8 import BB8; from spherov2.toy.bb9e import BB9E
         from spherov2.toy.r2d2 import R2D2; from spherov2.toy.r2q5 import R2Q5
+        from spherov2.toy.bolt import BOLT; from spherov2.toy.mini import Mini  # noqa
         from spherov2.sphero_edu import SpheroEduAPI, EventType  # noqa
-        check(True, "imports bleak + spherov2")
+        import bots, matrix as mxmod, robot_ui as rui  # noqa
+        check(True, "imports bleak + spherov2 + bots/matrix")
         for cls, model in ((BB9E, "BB9E"), (R2D2, "R2D2"), (R2Q5, "R2Q5")):
             missing = [n for _, n in emote_table(model) if not hasattr(cls.Animations, n)]
             check(not missing, "animation names valid for %s %s" % (model, missing or ""))
@@ -1766,12 +2113,13 @@ def selftest():
     dt_ = bandmod.DuelTrainer(); dt_.update(0.1, [dt_.BLOCK[dt_.attack]]); dt_.update(0.1, ["push"]); check(dt_.bot_hp == 5, "duel block + strike")
     import updater as um
     check(um.is_newer("v1.10.0", "1.9.9") and not um.is_newer("v1.2.0", "1.2.0") and um.is_newer("1.2.1", "1.2"), "version compare")
-    check(um.pick_asset([{"name": "src.zip"}, {"name": "Other.exe"}, {"name": "DroidCommander.exe"}])["name"] == "DroidCommander.exe"
+    check(um.pick_asset([{"name": "src.zip"}, {"name": "Other.exe"}, {"name": "BotCommander.exe"}])["name"] == "BotCommander.exe"
+          and um.pick_asset([{"name": "src.zip"}, {"name": "DroidCommander.exe"}])["name"] == "DroidCommander.exe"
           and um.pick_asset([{"name": "x.zip"}]) is None and um.pick_asset([{"name": "a.EXE"}])["name"] == "a.EXE", "asset selection")
-    bat = um.write_swap_script("C:\\t\\n.exe", "C:\\My Games\\DroidCommander.exe", [1234, 99], "v9.9.9")
+    bat = um.write_swap_script("C:\\t\\n.exe", "C:\\My Games\\BotCommander.exe", [1234, 99], "v9.9.9")
     txt = open(bat).read(); os.remove(bat)
     check(data_dir().lower() not in txt.lower() and "PID eq 1234" in txt and "PID eq 99" in txt and "move /y" in txt and "timeout" not in txt
-          and '"C:\\My Games\\DroidCommander.exe"' in txt and "DroidCommander-new.exe" in txt, "swap script waits for both pids, quotes paths, has fallback")
+          and '"C:\\My Games\\BotCommander.exe"' in txt and "BotCommander-new.exe" in txt, "swap script waits for both pids, quotes paths, has fallback")
     lp = path + "updlog"
     open(lp, "w").write("START v9.9.9\nOK v9.9.9\n"); check("still on" in um.read_last_result("1.2.2", lp), "detects version not changed")
     open(lp, "w").write("START v1.2.2\nOK v1.2.2\n"); check(um.read_last_result("1.2.2", lp).startswith("Updated"), "detects successful update")
@@ -1872,6 +2220,41 @@ def selftest():
         bp.v2_packet(17, 4, 0); check(False, "band probe refuses non-whitelisted commands")
     except AssertionError:
         check(True, "band probe refuses non-whitelisted commands")
+    # bots catalogue, display drawers, save-data migration
+    import bots, matrix as mxmod, robot_ui as rui, tempfile as _tfm, shutil as _shm
+    check(bots.has_matrix("BOLT") and bots.display_spec("BOLT")["width"] == 8 and bots.display_spec("BOLT")["style"] == "leds", "BOLT 8x8 LED drawer")
+    check(bots.has_lcd("BOLTPlus") and bots.display_spec("BOLTPlus")["width"] == 128 and bots.display_spec("BOLTPlus")["native_width"] == 128, "BOLT+ 128x128 LCD drawer")
+    check(not bots.has_matrix("Mini") and not bots.has_matrix("RVR") and bots.has_body_leds("RVR"), "Mini has no matrix, RVR has body LEDs")
+    check(bots.may_have("BOLT", "compass") and bots.may_have("BOLT", "ir") and bots.may_have("BOLT", "light") and not bots.may_have("Mini", "ir"), "BOLT sensors include compass/IR/light")
+    check(bots.may_have("BB8", "accel") and not bots.may_have("BB8", "ir") and bots.sensor_line("BB8", "ir", {})[2] == "missing", "droids grey out sensors they do not have")
+    types = [c.__name__ for c in bots.toy_classes()]
+    check("BOLT" in types and "BOLTPlus" in types and types.index("BOLTPlus") < types.index("BOLT"), "scanner lists BOLT+ (BP-) before BOLT (SB-)")
+    ddir = _tfm.mkdtemp()
+    e8 = mxmod.MatrixEditor(ddir, size=8, style="leds")
+    e8.set_pixel(1, 2, (255, 0, 0)); e8.fill((0, 0, 255)); e8.clear(); e8.apply_icon("heart")
+    pth = e8.save("heart8"); e8b = mxmod.MatrixEditor(ddir, size=8); e8b.load(pth)
+    check(e8b.size == 8 and e8b.frame[1][1] != (0, 0, 0), "BOLT design save/load")
+    e12 = mxmod.MatrixEditor(ddir, size=128, style="lcd")
+    e12.set_pixel(64, 64, (0, 255, 0)); ds = mxmod.downsample_to_8(e12.frame)
+    check(e12.size == 128 and len(ds) == 8 and len(ds[0]) == 8, "BOLT+ 128x128 downsamples to 8x8 for the emulator")
+    e12.save("lcd128"); check(any("lcd128" in s for s in e12.list_saves()), "BOLT+ design save")
+    check(len(rui.tabs_for("BOLT")) == 3 and rui.tabs_for("BOLT")[1][1] == "Matrix" and rui.tabs_for("BOLTPlus")[1][1] == "LCD", "distinct display tabs")
+    check(rui.theme("BOLT")["acc"] != rui.theme("Mini")["acc"] != rui.theme("RVR")["acc"], "each robot family has its own colours")
+    # migrate DroidCommander -> BotCommander once, never delete the old folder
+    appdata = _tfm.mkdtemp(); oldp = os.path.join(appdata, "DroidCommander"); newp = os.path.join(appdata, "BotCommander")
+    os.makedirs(oldp); open(os.path.join(oldp, "memory_test.json"), "w").write('{"xp": 7}')
+    prev = os.environ.get("APPDATA"); os.environ["APPDATA"] = appdata
+    got = data_dir()
+    check(got == newp and os.path.isdir(oldp) and os.path.exists(os.path.join(newp, "memory_test.json")), "save data copied from DroidCommander, old folder kept")
+    open(os.path.join(newp, "new_only.txt"), "w").write("x")
+    got2 = data_dir(); check(os.path.exists(os.path.join(newp, "new_only.txt")) and os.path.exists(os.path.join(oldp, "memory_test.json")), "second launch does not overwrite or delete")
+    if prev is None: os.environ.pop("APPDATA", None)
+    else: os.environ["APPDATA"] = prev
+    # one Sphero robot at a time
+    check(bots.is_sphero("BOLT") and not bots.is_star_wars("BOLT") and bots.is_star_wars("R2D2"), "family split")
+    kbm2 = kbm.Keybinds(path + "keys2")
+    check(kbm2.action_for_key("g") == "led_next" and kbm2.action_for_key("f8") == "sensors" and not kbm2.conflicts(), "new keybinds for LED/display/sensors")
+
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy"); os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     for sz in ((960, 540), (1024, 576), (1280, 720), (1920, 1080)):
         try:
@@ -1913,7 +2296,7 @@ def main():
         faulthandler.enable(_crash_fh)
     except Exception:
         pass
-    log("==== Droid Commander %s start (python %s, %s) ====" % (VERSION, sys.version.split()[0], sys.platform))
+    log("==== Bot Commander %s start (python %s, %s) ====" % (VERSION, sys.version.split()[0], sys.platform))
     try:
         run_gui(demo="--demo" in sys.argv)
     except Exception:
@@ -1925,11 +2308,11 @@ def main():
                 f.write("\n==== %s v%s ====\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, tb))
         except Exception:
             pass
-        msg = ("Sorry, Droid Commander crashed.\n\nThe details were saved to:\n%s\n\n"
-               "Your droids' memories are safe. Please send that file so it can be fixed.") % cp
+        msg = ("Sorry, Bot Commander crashed.\n\nThe details were saved to:\n%s\n\n"
+               "Your bots' memories are safe. Please send that file so it can be fixed.") % cp
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, msg, "Droid Commander", 0x10)
+            ctypes.windll.user32.MessageBoxW(None, msg, "Bot Commander", 0x10)
         except Exception:
             print(msg)
         sys.exit(1)

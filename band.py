@@ -1,4 +1,4 @@
-"""Force Band (EXPERIMENTAL) support + band games for Droid Commander.
+"""Force Band (EXPERIMENTAL) support + band games for Bot Commander.
 There is no public documentation of the Force Band's BLE protocol. Real-band support is a best-effort guess:
 the band is a 2017 Sphero device that uses the same 'usetheforce...band' unlock and API-v2 packets as BB-9E/R2-D2,
 so we try to talk to it through spherov2's BB-9E command set and read its accelerometer.
@@ -8,7 +8,7 @@ from collections import deque
 
 GESTURES = ["push", "pull", "left", "right", "up", "stop"]
 GESTURE_KEYS = {"push": "I", "pull": "K", "left": "J", "right": "L", "up": "U", "stop": "M"}
-KNOWN_DROID_PREFIXES = ("BB-", "GB-", "D2-", "Q5-", "SB-", "SM-", "SK-", "RV-", "2B-", "2O-")
+KNOWN_DROID_PREFIXES = ("BB-", "GB-", "D2-", "Q5-", "SB-", "SM-", "SK-", "RV-", "2B-", "2O-", "BP-")
 
 
 # ------------------------------------------------------------ gesture recognition (pure, unit tested)
