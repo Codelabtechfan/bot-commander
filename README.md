@@ -92,6 +92,20 @@ Each model has its own screen and only shows what that robot actually has.
 
 Keys: **G** next LED colour, **N** lights off, **B** clear display, **Y** next icon, **T** scroll text, **F8** sensors panel. You can change these in Keybinds. Controllers still work; on Sphero robots the face buttons also cycle LED colours.
 
+## Surface presets (ball robots)
+Ball-shaped robots (BB-8, BB-9E, BOLT, BOLT+, Mini, SPRK+, Sphero 2.0) have a **Surface** setting in the robot's Set menu: **Hard floor**, **Carpet**, **Rug**, or **Outdoor**. It is saved per robot. Walking droids (R2-D2, R2-Q5) and two-wheeled / tank robots (Ollie, RVR) are unchanged.
+
+The app used to send the full target speed on the very first drive command from a standstill. That is now treated as a bug on every surface: the bot always eases in from a stop, including on Hard floor, whether you use the keyboard, a controller, the on-screen pad, or the Force Band.
+
+**Carpet** and **Rug** are built around what happens on medium-pile carpet when that launch is too abrupt: the shell sticks, the inner cart climbs the inside wall and does a full backward loop, then later the shell suddenly breaks free and shoots off because the commanded speed was already high. Those presets:
+
+- start at a modest "breakaway" speed and increase it gradually
+- skip very low speeds that only make the motors buzz without moving the shell
+- watch the IMU and the locator: if the cart pitches past about 45–60° while the shell itself is not moving, they cut speed, let the bot settle, and retry more gently
+- once the locator shows the shell is actually rolling, they ramp smoothly up to the (capped) target instead of jumping to it
+
+Outdoor is a middle ground (slightly capped, still a careful launch). Hard floor does not cap top speed and does not use the carpet retry logic, but it still ramps from a standstill.
+
 ## Force Band
 Click **Force Band** at the bottom left. Droid control is unchanged: push/pull/left/right/stop/up still drive the **selected** droid when the target is set to **Selected**.
 
@@ -100,7 +114,7 @@ To drive a connected Sphero robot (BOLT, Mini, and so on) with the same gestures
 Real-band support is still experimental, and the Probe band button is still on the Debug log page.
 
 ## Sensors
-Every supported bot, including the Star Wars droids, streams the sensors it has. Press **F8** (or the Sensors tab on a Sphero robot screen) for live readings: accelerometer, gyroscope, IMU orientation, locator, velocity, battery and collisions. Compass, ambient light and IR are shown on BOLT / BOLT+. The colour sensor is shown on RVR. Sensors a model does not have are greyed out. This only reads values; it does not change how droids behave.
+Every supported bot, including the Star Wars droids, streams the sensors it has. Press **F8** (or the Sensors tab on a Sphero robot screen) for live readings: accelerometer, gyroscope, IMU orientation, locator, velocity, battery and collisions. Compass, ambient light and IR are shown on BOLT / BOLT+. The colour sensor is shown on RVR. Sensors a model does not have are greyed out. Readings are also used by the Carpet / Rug (and Outdoor) surface presets to spot a tip or a stuck shell. They do not change moods, animations or the Force Band droid path.
 
 ## Updates
 When a new version comes out, a green banner pops up. Click **Update now**, then **Restart & update**. You can also click **Check for updates**. The updater downloads the file for your platform (the `.exe` on Windows, the AppImage if you are running one, or the portable Linux tarball otherwise). On Android it opens the new APK (or the releases page) so you can install it; it cannot replace the running app in place. Desktop updaters ignore the APK. Existing 1.4.7 Windows installs can still find releases through GitHub's repo redirect.

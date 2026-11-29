@@ -3,6 +3,7 @@ and other Sphero robots (BOLT, BOLT+, Mini, SPRK+, Ollie, RVR and BLE Sphero 2.0
 Unofficial fan tool. Not affiliated with Sphero, Disney or Lucasfilm. Uses no movie assets."""
 import json, math, os, queue, random, shutil, subprocess, sys, threading, time, traceback
 import bots
+import carpet
 from compat import is_android
 
 APP = "Bot Commander"
@@ -97,6 +98,7 @@ class Personality:
         self.human_on = True   # idle emotes, greetings, reactions to you
         self.droid_on = True   # react to other connected droids (like the original app's Droid Interactions)
         self.onboard_idle = True  # droid's own built-in idle animations (BB-9E/R2-D2/R2-Q5 only)
+        self.surface = "hard"  # hard / carpet / rug / outdoor; ball bots only
         self.load()
 
     def load(self):
@@ -106,11 +108,12 @@ class Personality:
             for k in ("mood", "energy", "xp", "bumps", "pets", "sessions", "emotes", "drive_seconds", "last_seen", "human_on", "droid_on", "onboard_idle"):
                 if k in d:
                     setattr(self, k, d[k])
+            self.surface = carpet.normalize_preset(d.get("surface"), d.get("carpet_on"))
         except Exception:
             pass
 
     def save(self):
-        d = {k: getattr(self, k) for k in ("mood", "energy", "xp", "bumps", "pets", "sessions", "emotes", "drive_seconds", "last_seen", "human_on", "droid_on", "onboard_idle")}
+        d = {k: getattr(self, k) for k in ("mood", "energy", "xp", "bumps", "pets", "sessions", "emotes", "drive_seconds", "last_seen", "human_on", "droid_on", "onboard_idle", "surface")}
         d["last_seen"] = time.time()
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -220,6 +223,9 @@ class MockDroid:
     def drive(self, heading, speed):
         self.heading, self.speed = int(heading) % 360, int(max(-255, min(255, speed)))
         self.distance = getattr(self, "distance", 0.0) + abs(self.speed) * 0.0005
+
+    def restabilize(self):
+        self.calls.append(("restabilize", None))
 
     def emote(self, label):
         self.calls.append(("emote", label))
@@ -390,6 +396,9 @@ class RealDroid:
     def drive(self, heading, speed):
         self._drive = (int(heading) % 360, int(max(-255, min(255, speed))))
 
+    def restabilize(self):
+        self._q.put(("restabilize", None))
+
     def emote(self, label):
         self._q.put(("emote", label))
 
@@ -479,6 +488,11 @@ class RealDroid:
                         self.sensors["collision"] = (self.sensors.get("collision") or 0) + 1
                         if self.on_collision:
                             self.on_collision()
+                        # Aim / bump can leave the control system off; turn it back on.
+                        now_c = time.time()
+                        if now_c - getattr(self, "_last_restabilize", 0) > 1.0:
+                            self._last_restabilize = now_c
+                            self._q.put(("restabilize", None))
                     api.register_event(EventType.on_collision, _on_col)
                     for ev_, k_ in ((EventType.on_freefall, "pickup"), (EventType.on_landing, "putdown"), (EventType.on_gyro_max, "spin")):
                         api.register_event(ev_, (lambda *_, k_=k_: getattr(self, "on_sensor", None) and self.on_sensor(k_)))
@@ -538,32 +552,57 @@ class RealDroid:
             self.last_error = "%s: %s" % (what, (str(e) or type(e).__name__)[:80])
             log("[%s] %s FAILED after %.2fs: %s" % (self.name, what, time.time() - t0, traceback.format_exc()))
 
+    def _apply_stabilization(self):
+        """Re-enable the full control system. Safe to call after aim, a bump, or a tip cut."""
+        t = self.toy
+        if not hasattr(t, "set_stabilization"):
+            return
+        try:
+            from spherov2.commands.drive import StabilizationIndexes
+            idx = getattr(StabilizationIndexes, "FULL_CONTROL_SYSTEM", None) or list(StabilizationIndexes)[-1]
+            self._safe(lambda: t.set_stabilization(idx), "stabilization %s" % getattr(idx, "name", idx))
+        except Exception as e:
+            log("[%s] stabilization enum: %r" % (self.name, e))
+
     def _wake_up(self):
         """Wake fully: wake again after a pause, stabilization on, tripod for R2s (spherov2 toy methods)."""
         t = self.toy
         self._safe(lambda: t.wake(), "wake")
         time.sleep(0.6)
-        if hasattr(t, "set_stabilization"):
-            try:
-                from spherov2.commands.drive import StabilizationIndexes
-                idx = getattr(StabilizationIndexes, "FULL_CONTROL_SYSTEM", None) or list(StabilizationIndexes)[-1]
-                self._safe(lambda: t.set_stabilization(idx), "stabilization %s" % getattr(idx, "name", idx))
-            except Exception as e:
-                log("[%s] stabilization enum: %r" % (self.name, e))
+        self._apply_stabilization()
         if hasattr(t, "perform_leg_action"):
             from spherov2.commands.animatronic import R2LegActions
             self._safe(lambda: t.perform_leg_action(R2LegActions.THREE_LEGS), "tripod")
             time.sleep(1.0)
 
     def _send_drive(self, h, s):
+        """Send one roll packet. Prefer drive_control.roll_start so V1 toys
+        do not go through set_heading (CALIBRATE / speed 0) then set_speed,
+        which can make the shell buzz. Matches official V2 roll_start when
+        falling back to drive_with_heading (BACKWARD flag and heading+180
+        used together, once — not a second time on top of a flipped heading).
+        """
         t = self.toy
-        if hasattr(t, "drive_with_heading"):  # BB-9E / R2-D2 / R2-Q5: direct drive packet
+        h = int(h) % 360
+        s = int(s)
+        dc = getattr(t, "drive_control", None)
+        if dc is not None and hasattr(dc, "roll_start"):
+            dc.roll_start(h, s)
+            return
+        if hasattr(t, "drive_with_heading"):  # BB-9E / R2-D2 / R2-Q5 / V2 balls
             from spherov2.commands.drive import DriveFlags
             flag = DriveFlags.BACKWARD if s < 0 else DriveFlags.FORWARD
             hh = (h + 180) % 360 if s < 0 else h
-            t.drive_with_heading(min(255, abs(int(s))), int(hh) % 360, flag)
-        else:  # BB-8 (Ollie-based)
-            self.api.set_heading(h); self.api.set_speed(s)
+            t.drive_with_heading(min(255, abs(s)), hh, flag)
+            return
+        # Last resort for unusual toys: edu helpers still end at roll_start.
+        if getattr(self, "api", None) is not None:
+            try:
+                from spherov2.utils import ToyUtil
+                ToyUtil.roll_start(t, h, s)
+                return
+            except Exception:
+                self.api.set_speed(s)
 
     def diagnose(self):
         self._q.put(("diag", None))
@@ -639,11 +678,15 @@ class RealDroid:
             log("[%s] ==== MOTOR TEST end - tell us what physically moved ====" % self.name)
             self._sent = None
             return
+        if kind == "restabilize":
+            self._apply_stabilization()
+            return
         if kind == "aim":
             if arg == "start":
                 self._safe(lambda: api.stop_roll(), "aim stop"); self._safe(lambda: api.set_back_led(255), "aim light on")
             elif arg == "done":
                 self._safe(lambda: api.reset_aim(), "aim reset"); self._safe(lambda: api.set_back_led(0), "aim light off")
+                self._apply_stabilization()
             else:
                 self._safe(lambda: self._send_drive(int(arg), 0), "aim rotate")
             self._drive = self._sent = (0, 0)
@@ -862,6 +905,7 @@ class Brain:
         self.panel = "drive"  # sphero-only: drive / lights / sensors
         if not bots.is_star_wars(droid.model):
             self.p.droid_on = False  # no droid-to-droid / multi-bot pairing for Sphero robots
+        self.assist = carpet.SurfaceAssist() if carpet.is_ball(droid.model) else None
 
     def say(self, text):
         self.events.append((time.time(), text)); self.events = self.events[-6:]
@@ -980,6 +1024,13 @@ class Brain:
             self.next_idle = now + random.uniform(15, 30)
         if self.stance == "bipod" and speed > 0:
             self.stance = "tripod"; self.d.set_stance("tripod")
+        if self.assist is not None:
+            heading, speed, _why = self.assist.step(
+                dt, heading, speed,
+                sensors=getattr(self.d, "sensors", None),
+                preset=getattr(self.p, "surface", "hard"),
+                restabilize=getattr(self.d, "restabilize", None),
+            )
         self.d.drive(heading, speed)
         self.d.speed_now = speed
         frac = abs(speed) / 255.0
@@ -1877,6 +1928,11 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             bar(346, 200, 230, (batt or 0) / 100, (0, 170, 255), "Battery")
             bar(596, 200, 230, abs(sp) / 255, (255, 120, 60), "Speed  (max %d)%s" % (state["max"], "  REVERSE" if sp < 0 else ""))
             text("Distance travelled: %.1f m" % getattr(b.d, "distance", 0), (596, 230), FS, DIM)
+            if getattr(b, "assist", None) is not None:
+                surf = carpet.LABELS.get(getattr(b.p, "surface", "hard"), "Hard floor")
+                why = getattr(b.assist, "reason", "") or ""
+                extra = ("  ·  " + why) if why else ""
+                text("Surface: %s%s" % (surf, extra), (346, 230), FS, DIM)
             cx, cy = 760, 330
             hd = drive.get(id(b), [0])[0]
             pygame.draw.circle(screen, (50, 56, 76), (cx, cy), 40, 3)
@@ -2033,9 +2089,10 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             else:
                 buttons.clear()
                 ov = pygame.Surface((W, H), pygame.SRCALPHA); ov.fill((0, 0, 0, 160)); screen.blit(ov, (0, 0))
-                r_ = pygame.Rect(340, 190, 500, 350)
+                is_ball = carpet.is_ball(sf.d.model)
+                r_ = pygame.Rect(340, 140 if is_ball else 190, 520 if is_ball else 500, 500 if is_ball else 350)
                 pygame.draw.rect(screen, PANEL, r_, border_radius=14); pygame.draw.rect(screen, ACC, r_, 2, border_radius=14)
-                text("%s settings" % sf.d.name, (360, 216), FB)
+                text("%s settings" % sf.d.name, (360, r_.y + 26), FB)
                 def tog(attr, sf=sf):
                     setattr(sf.p, attr, not getattr(sf.p, attr)); sf.p.save()
                     log("[%s] %s = %s" % (sf.d.name, attr, getattr(sf.p, attr)))
@@ -2044,29 +2101,48 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 def all_off(sf=sf):
                     v = not (sf.p.human_on or sf.p.droid_on)
                     sf.p.human_on = sf.p.droid_on = v; sf.p.save()
+                def set_surface(key, sf=sf):
+                    sf.p.surface = key
+                    sf.p.save()
+                    if getattr(sf, "assist", None) is not None:
+                        sf.assist.reset()
+                    log("[%s] surface = %s" % (sf.d.name, key))
+                y0 = r_.y + 86
+                if hasattr(sf.d, "diagnose"):
+                    button((r_.right - 170, r_.y + 52, 150, 28), "Motor test (log)", sf.d.diagnose, col=(255, 190, 70), f=FS)
+                text("Firmware: %s    Battery: %s" % (getattr(sf.d, "firmware", None) or "?", ("%d%%" % sf.d.get_battery()) if sf.d.get_battery() is not None else "?"), (360, r_.y + 58), FS, DIM)
+                if is_ball:
+                    text("Surface", (360, y0), F)
+                    text("Carpet and Rug start gently from a standstill so the inner cart doesn't flip.", (360, y0 + 22), FS, DIM)
+                    cur = carpet.normalize_preset(getattr(sf.p, "surface", "hard"))
+                    for i, key in enumerate(carpet.PRESETS):
+                        on = cur == key
+                        button((360 + i * 122, y0 + 44, 116, 32), carpet.LABELS[key],
+                               (lambda k=key: set_surface(k)),
+                               col=(0, 200, 120) if on else (120, 120, 130), f=FS)
+                    y0 += 92
                 rows = [("Human interactions", "Reacts to being picked up, put down, nudged, spun", "human_on")]
                 if bots.is_star_wars(sf.d.model):
                     rows.append(("Droid interactions", "Reacts to your other connected droids", "droid_on"))
                 else:
-                    text("Sphero robots don't use droid-to-droid pairing. Only one can be connected.", (360, 330), FS, DIM)
+                    text("Sphero robots don't use droid-to-droid pairing. Only one can be connected.", (360, y0), FS, DIM)
+                    y0 += 28
                 for i, (lab, sub, attr) in enumerate(rows):
-                    yy = 276 + i * 56
+                    yy = y0 + i * 56
                     text(lab, (360, yy), F); text(sub, (360, yy + 24), FS, DIM)
                     on = getattr(sf.p, attr)
-                    button((730, yy + 4, 90, 34), "ON" if on else "OFF", (lambda a=attr: tog(a)), col=(0, 200, 120) if on else (120, 120, 130))
-                yy = 388
-                text(("On-board idle animations: always on" if sf.d.model in ONBOARD_IDLE_MODELS else "On-board idle animations: not on %s" % PRETTY.get(sf.d.model, sf.d.model)), (360, yy + 8), FS, DIM)
+                    button((r_.right - 110, yy + 4, 90, 34), "ON" if on else "OFF", (lambda a=attr: tog(a)), col=(0, 200, 120) if on else (120, 120, 130))
+                yy = y0 + len(rows) * 56 + 8
+                text(("On-board idle animations: always on" if sf.d.model in ONBOARD_IDLE_MODELS else "On-board idle animations: not on %s" % PRETTY.get(sf.d.model, sf.d.model)), (360, yy), FS, DIM)
                 anyon = sf.p.human_on or sf.p.droid_on
-                button((360, 456, 210, 36), "All interactions OFF" if anyon else "All interactions ON", all_off, col=(255, 130, 130) if anyon else (0, 200, 120), f=FS)
-                text("Saved in this droid's memory; re-sent on every connect.", (360, 506), FS, DIM)
-                if hasattr(sf.d, "diagnose"):
-                    button((670, 242, 150, 28), "Motor test (log)", sf.d.diagnose, col=(255, 190, 70), f=FS)
-                text("Firmware: %s    Battery: %s" % (getattr(sf.d, "firmware", None) or "?", ("%d%%" % sf.d.get_battery()) if sf.d.get_battery() is not None else "?"), (360, 248), FS, DIM)
+                by = r_.bottom - 84
+                button((360, by, 210, 36), "All interactions OFF" if anyon else "All interactions ON", all_off, col=(255, 130, 130) if anyon else (0, 200, 120), f=FS)
+                text("Saved in this droid's memory; re-sent on every connect.", (360, r_.bottom - 36), FS, DIM)
                 if getattr(sf.d, "volume", None) is not None and sf.d.model in ("R2D2", "R2Q5"):
-                    text("Volume %d%%" % (sf.d.volume * 100 // 255), (590, 466), FS)
-                    button((680, 458, 30, 30), "-", lambda sf=sf: sf.d.set_volume(max(0, sf.d.volume - 32)), col=(160, 160, 255), f=FS)
-                    button((714, 458, 30, 30), "+", lambda sf=sf: sf.d.set_volume(min(255, sf.d.volume + 32)), col=(160, 160, 255), f=FS)
-                button((760, 456, 70, 36), "Done", lambda: state.__setitem__("settings_for", None), col=(180, 180, 180))
+                    text("Volume %d%%" % (sf.d.volume * 100 // 255), (590, by + 10), FS)
+                    button((680, by, 30, 30), "-", lambda sf=sf: sf.d.set_volume(max(0, sf.d.volume - 32)), col=(160, 160, 255), f=FS)
+                    button((714, by, 30, 30), "+", lambda sf=sf: sf.d.set_volume(min(255, sf.d.volume + 32)), col=(160, 160, 255), f=FS)
+                button((r_.right - 90, by, 70, 36), "Done", lambda: state.__setitem__("settings_for", None), col=(180, 180, 180))
         cs = state.get("confirm_sleep")
         if cs:
             if cs not in brains():
@@ -2175,7 +2251,18 @@ def selftest():
     check(p2.start_session() == "back", "returning greeting")
     for m in SUPPORTED:
         d = MockDroid(m, "x"); b = Brain(d, Personality("t" + m, path + m)); b.greet()
-        b.update(0.1, 90, 255, True); check(d.speed == 255 and d.heading == 90, "drive %s" % m)
+        # Ball bots get a standstill launch ramp even on Hard floor (0-to-max was an app bug).
+        reached = False
+        for _ in range(30):
+            b.update(0.1, 90, 255, True)
+            if d.speed == 255 and d.heading == 90:
+                reached = True
+                break
+        check(reached, "drive %s" % m)
+        for _ in range(20):
+            b.update(0.1, 0, 0, False)
+            if d.speed == 0:
+                break
         d.simulate_bump(); b.last_react = 0; b.update(0.1, 0, 0, False)
         check(b.p.bumps == 1 and any(c[0] == "emote" for c in d.calls), "nudge reaction %s" % m)
         b.next_idle = 0; n = len(d.calls); b.update(0.1, 0, 0, False)
@@ -2341,6 +2428,73 @@ def selftest():
     rd2 = RealDroid.__new__(RealDroid); rd2.toy = _T(); rd2.model = "R2D2"; rd2.name = "t"; rd2.errors = 0; rd2.last_error = ""; rd2.api = rd2.Color = rd2._sent = None
     rd2._send_drive(90, 120); rd2._send_drive(90, -100); rd2._do(("dome", 45)); rd2._do(("stance", "bipod"))
     check(_T.calls == [("drive", (120, 90, 0)), ("drive", (100, 270, 1)), ("dome", 45.0), ("leg", 2)], "real R2 commands use toy methods (drive_with_heading/head/legs)")
+    class _RollToy:
+        def __init__(self):
+            self.calls = []
+            class _DC:
+                def __init__(self, o): self.o = o
+                def roll_start(self, h, s): self.o.calls.append(("roll_start", h, s))
+            self.drive_control = _DC(self)
+            def drive_with_heading(self, *a):
+                raise AssertionError("roll_start should be used when drive_control exists")
+            self.drive_with_heading = drive_with_heading
+    rt = _RollToy(); rds = RealDroid.__new__(RealDroid); rds.toy = rt; rds.api = None
+    rds._send_drive(10, 80); rds._send_drive(10, -80)
+    check(rt.calls == [("roll_start", 10, 80), ("roll_start", 10, -80)], "drive uses official roll_start (one packet, signed speed)")
+    # Surface presets, launch ramp, tip cut, stall skip
+    check(carpet.normalize_preset(None, True) == "carpet" and carpet.normalize_preset("Hard floor") == "hard", "surface preset aliases + old carpet flag")
+    ps = path + "surf"; pq = Personality("surf", ps); check(pq.surface == "hard", "surface defaults to hard floor")
+    pq.surface = "carpet"; pq.save()
+    check(Personality("surf", ps).surface == "carpet", "surface preset persists")
+    open(ps, "w").write('{"carpet_on": true}')
+    check(Personality("surf", ps).surface == "carpet", "old carpet_on flag migrates to Carpet preset")
+    d = MockDroid("BOLT", "launch"); b = Brain(d, Personality("launch", path + "launch"))
+    check(b.assist is not None and b.p.surface == "hard", "BOLT gets a surface assist, default hard floor")
+    b.update(0.05, 0, 160, True)
+    check(0 < d.speed < 80, "hard floor does not send full target speed from a standstill (was an app bug)")
+    for _ in range(25):
+        b.update(0.1, 0, 160, True)
+    check(d.speed == 160, "hard floor ramps up to the target once rolling time has passed")
+    d2 = MockDroid("BOLT", "cpet"); p2 = Personality("cpet", path + "cpet"); p2.surface = "carpet"
+    b2 = Brain(d2, p2); b2.update(0.05, 0, 200, True)
+    check(d2.speed == 42, "carpet launch starts at the breakaway speed, not the cap or the target")
+    b2.update(0.2, 0, 200, True)
+    check(d2.speed > 42 and d2.speed < 90, "carpet launch climbs gradually while the shell is still")
+    # User asked for a creep in the stall band: must not vibrate (send 0)
+    d3 = MockDroid("BOLT", "stall"); p3 = Personality("stall", path + "stall"); p3.surface = "carpet"
+    b3 = Brain(d3, p3); b3.update(0.05, 0, 20, True)
+    check(d3.speed == 0, "carpet skips near-stall speeds that only make the shell vibrate")
+    # Pitch past ~50° with locator still at 0: cut, restabilise, settle, gentler retry
+    d4 = MockDroid("BOLT", "tip"); p4 = Personality("tip", path + "tip"); p4.surface = "carpet"
+    b4 = Brain(d4, p4)
+    b4.update(0.05, 0, 200, True)
+    launched = d4.speed
+    d4.sensors["imu"] = {"pitch": 55, "roll": 0, "yaw": 0}
+    d4.sensors["locator"] = {"x": 0, "y": 0}
+    d4.sensors["velocity"] = {"x": 80, "y": 0}  # wheels spinning, shell not moving — trust locator
+    d4.calls.clear()
+    b4.update(0.05, 0, 200, True)
+    check(d4.speed == 0 and ("restabilize", None) in d4.calls, "carpet cuts speed and restabilises when the cart tips and the shell is still")
+    b4.update(0.2, 0, 200, True)
+    check(d4.speed == 0 and b4.assist.phase == "settle", "after a tip the bot sits still to settle")
+    # Fast-forward the settle timer and retry
+    b4.assist.hold_until = 0
+    b4.update(0.05, 0, 200, True)
+    check(0 < d4.speed < launched, "after settling, carpet retries with a gentler launch")
+    # Once the locator shows the shell is actually moving, cruise toward the cap (~140)
+    d4.sensors["imu"] = {"pitch": 0, "roll": 0, "yaw": 0}
+    d4.sensors["locator"] = {"x": 0, "y": 30}  # 30 cm in 0.05 s >> rolling threshold
+    before = d4.speed
+    b4.update(0.05, 0, 200, True)
+    check(b4.assist.phase == "rolling" and d4.speed >= before, "once the locator shows motion, carpet ramps toward the target instead of jumping")
+    # Must not rocket: a long dt while just starting to roll still rate-limits
+    d4.sensors["locator"] = {"x": 0, "y": 60}
+    b4.update(1.0, 0, 200, True)
+    cap = int(round(0.55 * 255))
+    check(d4.speed <= cap, "carpet speed is capped and a long frame cannot jump past the cap")
+    d5 = MockDroid("R2D2", "noramp"); b5 = Brain(d5, Personality("noramp", path + "noramp"))
+    b5.update(0.05, 90, 200, True)
+    check(d5.speed == 200 and b5.assist is None, "R2 walking droids are unchanged (no surface ramp)")
     d = MockDroid("R2D2", "hu"); b = Brain(d, Personality("hu", path + "hu")); d.calls.clear()
     d.simulate("pickup"); b.update(0.1, 0, 0, False); check(any(c[0] == "emote" for c in d.calls) and "pickup" in b.signals, "human interaction: reacts to pick-up")
     b.p.human_on = False; d.calls.clear(); b.last_react = 0; d.simulate("spin"); b.update(0.1, 0, 0, False); check(not any(c[0] == "emote" for c in d.calls), "human interactions off: no reaction")

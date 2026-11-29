@@ -41,13 +41,16 @@ class Pygame261Recipe(Pygame2Recipe):
                 if old in txt and "simd_blitters_sse2.c" not in txt:
                     txt = txt.replace(old, new)
                 open(tmpl, "w", encoding="utf-8").write(txt)
-            # drop pre-generated Cython C so it is rebuilt against this CPython
+            # 2.6.1's GitHub tarball does not ship pre-generated _sdl2 C except
+            # the handwritten touch.c (there is no touch.pyx). Leave that file
+            # alone; setup.py will Cythonise the other _sdl2 modules because
+            # audio.c is missing. Drop any leftover generated C and the
+            # optional _sprite module if a different archive includes them.
             for rel in (
                 "src_c/_sdl2/sdl2.c",
                 "src_c/_sdl2/audio.c",
                 "src_c/_sdl2/video.c",
                 "src_c/_sdl2/mixer.c",
-                "src_c/_sdl2/touch.c",
                 "src_c/_sdl2/controller.c",
                 "src_c/_sprite.c",
                 "src_c/_sprite.pyx",
