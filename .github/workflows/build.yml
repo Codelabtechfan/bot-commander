@@ -137,9 +137,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: buildozer-${{ hashFiles('buildozer.spec', 'requirements.txt', 'packaging/android/**', 'compat.py') }}
+          key: buildozer-p4a2024-${{ hashFiles('buildozer.spec', 'requirements.txt', 'packaging/android/**', 'compat.py') }}
           restore-keys: |
-            buildozer-
+            buildozer-p4a2024-
       - name: Build APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE }}

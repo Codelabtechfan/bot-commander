@@ -33,6 +33,8 @@ android.allow_backup = True
 p4a.bootstrap = sdl2
 p4a.hook = packaging/android/p4a_hook.py
 p4a.local_recipes = packaging/android/p4a-recipes
+# Stick to a p4a release that ships CPython 3.11, not 3.14 (Cython/pygame fail on 3.14).
+p4a.branch = v2024.01.21
 
 [buildozer]
 log_level = 2
