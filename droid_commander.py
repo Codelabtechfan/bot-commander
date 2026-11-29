@@ -2986,11 +2986,10 @@ def run_scan_test(timeout=8.0):
         lines.append("imported spherov2.adapter.bleak_adapter")
         _scan_test_emit(lines[-1])
         if is_android():
-            try:
-                request_android_permissions()
-            except Exception as e:
-                lines.append("permissions: %r" % e)
-                _scan_test_emit(lines[-1])
+            # Do not call request_android_permissions() here: bleak's scanner
+            # also requests them, and Android allows only one request at a
+            # time — a second request hangs find_toys forever. CI already
+            # grants the permissions with adb before launch.
             from android_bleak import init_android_bleak_jni
             init_android_bleak_jni()
             from jnius import autoclass
