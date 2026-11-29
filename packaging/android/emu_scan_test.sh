@@ -111,15 +111,12 @@ pull_app_log() {
         /data/data/$PKG/files/log.txt
     do
         if adb exec-out cat "$p" > "$dest" 2>/tmp/pull_log_err; then
-            if [[ -s "$dest" ]]; then
+            if [[ -s "$dest" ]] && ! grep -q "No such file or directory" "$dest"; then
                 echo "Pulled app log $p ($(wc -c < "$dest") bytes)"
                 return 0
             fi
         fi
-        # some adb versions write the error into the dest file
-        if ! grep -q "Scan\|display\|====\|failed" "$dest" 2>/dev/null; then
-            : > "$dest"
-        fi
+        : > "$dest"
     done
     echo "No app log.txt readable"
     cat /tmp/pull_log_err 2>/dev/null || true
@@ -151,27 +148,12 @@ tap_scan_button() {
     local points=()
     if [[ -s "$cap" ]]; then
         python3 "$HERE/tap_scan_button.py" "$cap" | tee scan_button.txt || true
-        local cx cy x0 y0 bw bh
-        cx=$(awk '/^SCAN_BUTTON/{print $2}' scan_button.txt)
-        cy=$(awk '/^SCAN_BUTTON/{print $3}' scan_button.txt)
-        x0=$(awk '/^SCAN_BUTTON/{gsub(/bbox=/, "", $4); print $4}' scan_button.txt)
-        y0=$(awk '/^SCAN_BUTTON/{print $5}' scan_button.txt)
-        bw=$(awk '/^SCAN_BUTTON/{gsub(/x/, " ", $6); print $6}' scan_button.txt)
-        if [[ -n "$cx" && -n "$cy" ]]; then
-            points+=("$cx $cy")
-            points+=("$cx $((cy-20))" "$cx $((cy+20))" "$cx $((cy+40))")
-            points+=("$((cx-20)) $cy" "$((cx+20)) $cy")
-            if [[ -n "$x0" && -n "$y0" ]]; then
-                points+=("$((x0+20)) $((y0+10))" "$((x0+40)) $((y0+16))")
-            fi
-        fi
+        while read -r _tag x y; do
+            points+=("$x $y")
+        done < <(awk '/^TAP_GRID|^SCAN_BUTTON/{print $1, $2, $3}' scan_button.txt)
     fi
-    # Windowed 1080x720 at the top of a 1080x1920 panel (scale 0.915, oy=30)
-    points+=("69 153" "69 140" "69 165" "90 153" "50 153")
-    # Same window vertically centered ((1920-720)/2=600 -> +153=753)
-    points+=("69 753" "69 722" "69 738" "69 770" "90 753")
-    # Fullscreen letterbox of 1180x720 onto 1080x1920 (oy≈597..630)
-    points+=("69 705" "69 738" "69 768")
+    # Extra guesses if the screenshot locator is slightly off SDL event space
+    points+=("69 722" "69 738" "69 754" "69 768" "90 722" "69 153")
     local g
     for g in "${points[@]}"; do
         echo "Tapping $g"

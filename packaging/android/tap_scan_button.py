@@ -104,6 +104,13 @@ def main():
     x0, y0, n, fill, bw, bh, cx, cy = pick
     print("SCAN_BUTTON %d %d bbox=%d,%d %dx%d fill=%.2f pixels=%d screen=%dx%d" % (
         cx, cy, x0, y0, bw, bh, fill, n, w, h))
+    # A tight grid so adb taps still hit if SDL event space is slightly offset.
+    ys = sorted(set([cy, y0 + bh // 3, y0 + 2 * bh // 3, y0 + 4, y0 + bh - 4, cy - 15, cy + 15, cy + 30]))
+    xs = sorted(set([cx, x0 + 8, x0 + bw // 2, x0 + bw - 8]))
+    for y in ys:
+        for x in xs:
+            if 0 <= x < w and 0 <= y < h:
+                print("TAP_GRID %d %d" % (x, y))
     return 0
 
 
