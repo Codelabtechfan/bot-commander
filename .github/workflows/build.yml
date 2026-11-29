@@ -220,4 +220,6 @@ jobs:
             emu_scan_v163_logcat.txt
             emu_scan_v163_app_log.txt
             scan_button.txt
+            screen.png
+            screen-scan.png
           if-no-files-found: warn

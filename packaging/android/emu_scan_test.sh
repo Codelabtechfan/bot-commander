@@ -104,18 +104,25 @@ stop_logcat() {
 pull_app_log() {
     local dest="$1"
     : > "$dest"
+    echo "adb identity: $(adb shell id 2>/dev/null | tr -d '\r')"
+    adb shell ls -la /data/user/0/$PKG/files/ /data/data/$PKG/files/ 2>&1 | sed 's/\r$//' | tail -n 40 || true
     for p in \
-        /data/data/$PKG/files/log.txt \
-        /data/user/0/$PKG/files/log.txt
+        /data/user/0/$PKG/files/log.txt \
+        /data/data/$PKG/files/log.txt
     do
-        if adb shell "test -f $p && cat $p" > "$dest" 2>/dev/null; then
+        if adb exec-out cat "$p" > "$dest" 2>/tmp/pull_log_err; then
             if [[ -s "$dest" ]]; then
-                echo "Pulled app log $p ($(wc -l < "$dest") lines)"
+                echo "Pulled app log $p ($(wc -c < "$dest") bytes)"
                 return 0
             fi
         fi
+        # some adb versions write the error into the dest file
+        if ! grep -q "Scan\|display\|====\|failed" "$dest" 2>/dev/null; then
+            : > "$dest"
+        fi
     done
     echo "No app log.txt readable"
+    cat /tmp/pull_log_err 2>/dev/null || true
     return 1
 }
 
@@ -133,38 +140,44 @@ has_scan_failed_cnfe() {
 pip install --user -q pillow >/dev/null 2>&1 || pip3 install -q pillow >/dev/null 2>&1 || true
 
 tap_scan_button() {
-    # Prefer a real screenshot of the pygame SCAN button; fall back to
-    # a few letterboxed guesses for a 1180x720 canvas.
+    # The SCAN button is drawn by pygame, so uiautomator cannot see it.
+    # Screencap coordinates can disagree with SDL event space (windowed
+    # 1080x720 on a 1080x1920 display, letterbox, status bar). Tap the
+    # detected blob and a grid of likely canvas mappings.
     local cap=screen.png
     adb exec-out screencap -p > "$cap" 2>/dev/null || true
+    cp -f "$cap" "screen-scan.png" 2>/dev/null || true
+    echo "wm size: $(adb shell wm size 2>/dev/null | tr -d '\r')"
+    local points=()
     if [[ -s "$cap" ]]; then
-        if python3 "$HERE/tap_scan_button.py" "$cap" | tee scan_button.txt; then
-            local xy
-            xy=$(awk '/^SCAN_BUTTON/{print $2, $3}' scan_button.txt)
-            if [[ -n "$xy" ]]; then
-                echo "Tapping SCAN at $xy (from screencap)"
-                # shellcheck disable=SC2086
-                adb shell input tap $xy
-                return 0
+        python3 "$HERE/tap_scan_button.py" "$cap" | tee scan_button.txt || true
+        local cx cy x0 y0 bw bh
+        cx=$(awk '/^SCAN_BUTTON/{print $2}' scan_button.txt)
+        cy=$(awk '/^SCAN_BUTTON/{print $3}' scan_button.txt)
+        x0=$(awk '/^SCAN_BUTTON/{gsub(/bbox=/, "", $4); print $4}' scan_button.txt)
+        y0=$(awk '/^SCAN_BUTTON/{print $5}' scan_button.txt)
+        bw=$(awk '/^SCAN_BUTTON/{gsub(/x/, " ", $6); print $6}' scan_button.txt)
+        if [[ -n "$cx" && -n "$cy" ]]; then
+            points+=("$cx $cy")
+            points+=("$cx $((cy-20))" "$cx $((cy+20))" "$cx $((cy+40))")
+            points+=("$((cx-20)) $cy" "$((cx+20)) $cy")
+            if [[ -n "$x0" && -n "$y0" ]]; then
+                points+=("$((x0+20)) $((y0+10))" "$((x0+40)) $((y0+16))")
             fi
         fi
     fi
-    echo "Screenshot locator missed; trying letterbox guesses"
-    local guesses=(
-        "69 154"
-        "75 135"
-        "69 754"
-        "90 200"
-        "120 180"
-        "70 250"
-        "80 320"
-    )
+    # Windowed 1080x720 at the top of a 1080x1920 panel (scale 0.915, oy=30)
+    points+=("69 153" "69 140" "69 165" "90 153" "50 153")
+    # Same window vertically centered ((1920-720)/2=600 -> +153=753)
+    points+=("69 753" "69 722" "69 738" "69 770" "90 753")
+    # Fullscreen letterbox of 1180x720 onto 1080x1920 (oy≈597..630)
+    points+=("69 705" "69 738" "69 768")
     local g
-    for g in "${guesses[@]}"; do
-        echo "Tapping guess $g"
+    for g in "${points[@]}"; do
+        echo "Tapping $g"
         # shellcheck disable=SC2086
-        adb shell input tap $g
-        sleep 0.4
+        adb shell input tap $g || true
+        sleep 0.15
     done
 }
 
@@ -206,7 +219,7 @@ for attempt in 1 2 3; do
     echo "v1.6.3 SCAN tap attempt $attempt"
     adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
     tap_scan_button
-    sleep 6
+    sleep 12
     pull_app_log emu_scan_v163_app_log.txt || true
     if has_cnfe "$LOG_A" || has_cnfe emu_scan_v163_app_log.txt || has_scan_failed_cnfe "$LOG_A" || has_scan_failed_cnfe emu_scan_v163_app_log.txt; then
         break
