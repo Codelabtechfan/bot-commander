@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Bot Commander
+Source: https://github.com/Codelabtechfan/bot-commander
+Comment: Unofficial fan tool. Not affiliated with Sphero, Disney or Lucasfilm.
+
+Files: *
+Copyright: Cookie Gamer and contributors
+License: other
+ This project does not ship a separate license file. It is an unofficial
+ fan tool and uses no movie logos, fonts or sounds.

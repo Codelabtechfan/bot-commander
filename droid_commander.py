@@ -1,11 +1,11 @@
 """Bot Commander - drive Sphero app-enabled Star Wars droids (BB-8, BB-9E, R2-D2, R2-Q5)
 and other Sphero robots (BOLT, BOLT+, Mini, SPRK+, Ollie, RVR and BLE Sphero 2.0).
 Unofficial fan tool. Not affiliated with Sphero, Disney or Lucasfilm. Uses no movie assets."""
-import json, math, os, queue, random, shutil, sys, threading, time, traceback
+import json, math, os, queue, random, shutil, subprocess, sys, threading, time, traceback
 import bots
 
 APP = "Bot Commander"
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -13,17 +13,47 @@ ONBOARD_IDLE_MODELS = ("BB9E", "R2D2", "R2Q5")  # spherov2 Animatronic.enable_id
 PRETTY = bots.PRETTY
 
 
+XDG_APP_FOLDER = "bot-commander"
+
+
 def data_dir():
-    """App save folder. On first launch, copy %APPDATA%\\DroidCommander to BotCommander
-    if the new folder does not already exist. Never deletes the old folder."""
-    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
-    d = os.path.join(base, APP_FOLDER)
-    old = os.path.join(base, OLD_APP_FOLDER)
-    if not os.path.exists(d) and os.path.isdir(old):
-        try:
-            shutil.copytree(old, d)
-        except Exception:
-            pass
+    """App save folder. Never deletes an old folder; copies it once if the new one is missing.
+
+    Windows: %APPDATA%\\BotCommander (migrated from DroidCommander).
+    Linux: $XDG_CONFIG_HOME/bot-commander or ~/.config/bot-commander
+    (migrated from BotCommander or DroidCommander in the same config home).
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+        d = os.path.join(base, APP_FOLDER)
+        old = os.path.join(base, OLD_APP_FOLDER)
+        if not os.path.exists(d) and os.path.isdir(old):
+            try:
+                shutil.copytree(old, d)
+            except Exception:
+                pass
+        os.makedirs(d, exist_ok=True)
+        return d
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    homes = [base]
+    default = os.path.join(os.path.expanduser("~"), ".config")
+    if os.path.abspath(base) != os.path.abspath(default):
+        homes.append(default)
+    d = os.path.join(base, XDG_APP_FOLDER)
+    if not os.path.exists(d):
+        for home in homes:
+            found = False
+            for legacy in (APP_FOLDER, OLD_APP_FOLDER):
+                src = os.path.join(home, legacy)
+                if os.path.isdir(src):
+                    try:
+                        shutil.copytree(src, d)
+                    except Exception:
+                        pass
+                    found = True
+                    break
+            if found:
+                break
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -1396,10 +1426,16 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         lp = os.path.join(data_dir(), "log.txt")
         text("File: " + lp, (346, 138), FS, DIM)
         def open_folder():
+            folder = data_dir()
             try:
-                os.startfile(data_dir())
+                if sys.platform == "win32":
+                    os.startfile(folder)
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", folder])
+                else:
+                    subprocess.Popen(["xdg-open", folder])
             except Exception as e:
-                state["status"] = "Open the folder yourself: %s" % data_dir()
+                state["status"] = "Open the folder yourself: %s" % folder
         button((690, 104, 140, 30), "Open folder", open_folder, col=(0, 200, 140), f=FS)
         def probe():
             if state.get("probing"):
@@ -1859,7 +1895,8 @@ def run_gui(demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 text(s, (346, yy), FS, TXT if now - t0 < 6 else DIM); yy += 18
         else:
             text("No bot connected.", (346, 110), FB, DIM)
-            for i, s in enumerate(["1. Turn on Bluetooth in Windows settings.", "2. Wake your droid or Sphero robot (off the charger).",
+            bt = "1. Turn on Bluetooth in Windows settings." if sys.platform == "win32" else "1. Turn on Bluetooth (install BlueZ; join the bluetooth group — see README)."
+            for i, s in enumerate([bt, "2. Wake your droid or Sphero robot (off the charger).",
                                    "3. Keep it close to the PC and press SCAN.", "4. Click it to connect. Up to 4 droids, plus one Sphero robot.",
                                    "", "Tip: + Demo droid tries the Star Wars screens.", "        + Demo robot tries a Sphero robot screen (BOLT, Mini...)."]):
                 text(s, (346, 160 + i * 26))
@@ -2113,13 +2150,26 @@ def selftest():
     dt_ = bandmod.DuelTrainer(); dt_.update(0.1, [dt_.BLOCK[dt_.attack]]); dt_.update(0.1, ["push"]); check(dt_.bot_hp == 5, "duel block + strike")
     import updater as um
     check(um.is_newer("v1.10.0", "1.9.9") and not um.is_newer("v1.2.0", "1.2.0") and um.is_newer("1.2.1", "1.2"), "version compare")
-    check(um.pick_asset([{"name": "src.zip"}, {"name": "Other.exe"}, {"name": "BotCommander.exe"}])["name"] == "BotCommander.exe"
-          and um.pick_asset([{"name": "src.zip"}, {"name": "DroidCommander.exe"}])["name"] == "DroidCommander.exe"
-          and um.pick_asset([{"name": "x.zip"}]) is None and um.pick_asset([{"name": "a.EXE"}])["name"] == "a.EXE", "asset selection")
-    bat = um.write_swap_script("C:\\t\\n.exe", "C:\\My Games\\BotCommander.exe", [1234, 99], "v9.9.9")
+    mixed = [{"name": "src.zip"}, {"name": "Other.exe"}, {"name": "BotCommander.exe"},
+             {"name": "BotCommander-1.5.1-x86_64.AppImage"}, {"name": "bot-commander_1.5.1_amd64.deb"},
+             {"name": "bot-commander-1.5.1-1-x86_64.pkg.tar.zst"}, {"name": "BotCommander-linux-x86_64.tar.gz"}, {"name": "PKGBUILD"}]
+    check(um.pick_asset(mixed, platform="windows")["name"] == "BotCommander.exe"
+          and um.pick_asset([{"name": "src.zip"}, {"name": "DroidCommander.exe"}], platform="windows")["name"] == "DroidCommander.exe"
+          and um.pick_asset([{"name": "x.zip"}], platform="windows") is None
+          and um.pick_asset([{"name": "a.EXE"}], platform="windows")["name"] == "a.EXE", "asset selection")
+    check(um.pick_asset(mixed, platform="linux", kind="appimage")["name"].endswith(".AppImage")
+          and um.pick_asset(mixed, platform="linux", kind="tarball")["name"] == "BotCommander-linux-x86_64.tar.gz"
+          and um.pick_asset(mixed, platform="linux", kind="appimage")["name"] != um.pick_asset(mixed, platform="windows")["name"]
+          and um.pick_asset([{"name": "bot-commander-1.5.1-1-x86_64.pkg.tar.zst"}, {"name": "bot-commander_1.5.1_amd64.deb"}], platform="linux", kind="tarball") is None,
+          "updater picks AppImage or tarball on Linux, never the .deb, .pkg or .exe")
+    bat = um.write_swap_script("C:\\t\\n.exe", "C:\\My Games\\BotCommander.exe", [1234, 99], "v9.9.9", platform="win32")
     txt = open(bat).read(); os.remove(bat)
     check(data_dir().lower() not in txt.lower() and "PID eq 1234" in txt and "PID eq 99" in txt and "move /y" in txt and "timeout" not in txt
           and '"C:\\My Games\\BotCommander.exe"' in txt and "BotCommander-new.exe" in txt, "swap script waits for both pids, quotes paths, has fallback")
+    sh = um.write_swap_script("/tmp/newbin", "/home/me/BotCommander", [1234, 99], "v9.9.9", platform="linux")
+    stxt = open(sh).read(); os.remove(sh)
+    check("kill -0 1234" in stxt and "kill -0 99" in stxt and "BotCommander-new" in stxt and "chmod +x" in stxt
+          and "/home/me/BotCommander" in stxt and data_dir() not in stxt, "Linux swap script waits for both pids, chmod, fallback")
     lp = path + "updlog"
     open(lp, "w").write("START v9.9.9\nOK v9.9.9\n"); check("still on" in um.read_last_result("1.2.2", lp), "detects version not changed")
     open(lp, "w").write("START v1.2.2\nOK v1.2.2\n"); check(um.read_last_result("1.2.2", lp).startswith("Updated"), "detects successful update")
@@ -2240,16 +2290,34 @@ def selftest():
     e12.save("lcd128"); check(any("lcd128" in s for s in e12.list_saves()), "BOLT+ design save")
     check(len(rui.tabs_for("BOLT")) == 3 and rui.tabs_for("BOLT")[1][1] == "Matrix" and rui.tabs_for("BOLTPlus")[1][1] == "LCD", "distinct display tabs")
     check(rui.theme("BOLT")["acc"] != rui.theme("Mini")["acc"] != rui.theme("RVR")["acc"], "each robot family has its own colours")
-    # migrate DroidCommander -> BotCommander once, never delete the old folder
-    appdata = _tfm.mkdtemp(); oldp = os.path.join(appdata, "DroidCommander"); newp = os.path.join(appdata, "BotCommander")
-    os.makedirs(oldp); open(os.path.join(oldp, "memory_test.json"), "w").write('{"xp": 7}')
-    prev = os.environ.get("APPDATA"); os.environ["APPDATA"] = appdata
-    got = data_dir()
-    check(got == newp and os.path.isdir(oldp) and os.path.exists(os.path.join(newp, "memory_test.json")), "save data copied from DroidCommander, old folder kept")
-    open(os.path.join(newp, "new_only.txt"), "w").write("x")
-    got2 = data_dir(); check(os.path.exists(os.path.join(newp, "new_only.txt")) and os.path.exists(os.path.join(oldp, "memory_test.json")), "second launch does not overwrite or delete")
-    if prev is None: os.environ.pop("APPDATA", None)
-    else: os.environ["APPDATA"] = prev
+    # migrate DroidCommander -> BotCommander (Windows) / bot-commander (XDG) once; never delete the old folder
+    def _restore(key, prev):
+        if prev is None: os.environ.pop(key, None)
+        else: os.environ[key] = prev
+    if sys.platform == "win32":
+        appdata = _tfm.mkdtemp(); oldp = os.path.join(appdata, "DroidCommander"); newp = os.path.join(appdata, "BotCommander")
+        os.makedirs(oldp); open(os.path.join(oldp, "memory_test.json"), "w").write('{"xp": 7}')
+        prev = os.environ.get("APPDATA"); os.environ["APPDATA"] = appdata
+        got = data_dir()
+        check(got == newp and os.path.isdir(oldp) and os.path.exists(os.path.join(newp, "memory_test.json")), "save data copied from DroidCommander, old folder kept")
+        open(os.path.join(newp, "new_only.txt"), "w").write("x")
+        got2 = data_dir(); check(os.path.exists(os.path.join(newp, "new_only.txt")) and os.path.exists(os.path.join(oldp, "memory_test.json")), "second launch does not overwrite or delete")
+        _restore("APPDATA", prev)
+    else:
+        xdg = _tfm.mkdtemp(); oldp = os.path.join(xdg, "DroidCommander"); newp = os.path.join(xdg, "bot-commander")
+        os.makedirs(oldp); open(os.path.join(oldp, "memory_test.json"), "w").write('{"xp": 7}')
+        prev = os.environ.get("XDG_CONFIG_HOME"); os.environ["XDG_CONFIG_HOME"] = xdg
+        got = data_dir()
+        check(got == newp and os.path.isdir(oldp) and os.path.exists(os.path.join(newp, "memory_test.json")), "save data copied from DroidCommander, old folder kept")
+        open(os.path.join(newp, "new_only.txt"), "w").write("x")
+        got2 = data_dir(); check(os.path.exists(os.path.join(newp, "new_only.txt")) and os.path.exists(os.path.join(oldp, "memory_test.json")), "second launch does not overwrite or delete")
+        # also migrate a leftover ~/.config/BotCommander name
+        xdg2 = _tfm.mkdtemp(); leg = os.path.join(xdg2, "BotCommander"); dest = os.path.join(xdg2, "bot-commander")
+        os.makedirs(leg); open(os.path.join(leg, "keep.json"), "w").write("{}")
+        os.environ["XDG_CONFIG_HOME"] = xdg2
+        got3 = data_dir()
+        check(got3 == dest and os.path.exists(os.path.join(dest, "keep.json")) and os.path.isdir(leg), "XDG migrates BotCommander folder, old kept")
+        _restore("XDG_CONFIG_HOME", prev)
     # one Sphero robot at a time
     check(bots.is_sphero("BOLT") and not bots.is_star_wars("BOLT") and bots.is_star_wars("R2D2"), "family split")
     kbm2 = kbm.Keybinds(path + "keys2")

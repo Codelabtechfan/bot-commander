@@ -1,7 +1,9 @@
-name: Build Windows exe
+name: Build
 on: [push, workflow_dispatch]
+
 jobs:
-  build:
+  windows:
+    name: Windows exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +21,7 @@ jobs:
           $v = (Select-String -Path droid_commander.py -Pattern '^VERSION = "(.*)"').Matches[0].Groups[1].Value
           if ((Get-Content selftest_result.txt) -ne "OK $v") { Write-Error "expected OK $v"; exit 1 }
       - uses: actions/upload-artifact@v4
-        with: {name: BotCommander, path: dist/BotCommander.exe}
+        with: {name: BotCommander-windows, path: dist/BotCommander.exe}
       - name: Test update swap helper on real Windows
         shell: pwsh
         run: |
@@ -27,9 +29,81 @@ jobs:
           Copy-Item C:\Windows\System32\whoami.exe "$d\BotCommander.exe"
           Copy-Item C:\Windows\System32\hostname.exe "$env:RUNNER_TEMP\new.exe"
           $want = (Get-FileHash "$env:RUNNER_TEMP\new.exe").Hash
-          $bat = python -c "import updater; print(updater.write_swap_script(r'$env:RUNNER_TEMP\new.exe', r'$d\BotCommander.exe', [999999], 'v0.0.1'))"
+          $bat = python -c "import updater; print(updater.write_swap_script(r'$env:RUNNER_TEMP\new.exe', r'$d\BotCommander.exe', [999999], 'v0.0.1', platform='win32'))"
           cmd /c $bat
           Start-Sleep 3
           Get-Content "$env:TEMP\BotCommanderUpdate.log"
           if ((Get-FileHash "$d\BotCommander.exe").Hash -ne $want) { Write-Error "swap failed"; exit 1 }
           if (-not (Select-String -Path "$env:TEMP\BotCommanderUpdate.log" -Pattern "^OK v0.0.1")) { exit 1 }
+
+  linux:
+    name: Linux packages
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Install packagers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev fakeroot zstd wget file
+      - run: pip install -r requirements.txt "pyinstaller>=6.10"
+      - name: PyInstaller
+        run: >
+          pyinstaller --onefile --windowed --name BotCommander
+          --collect-all spherov2 --collect-all bleak --collect-all dbus_fast --collect-all pygame
+          --hidden-import bleak.backends.bluezdbus
+          --hidden-import modes --hidden-import band --hidden-import updater
+          --hidden-import keybinds --hidden-import display --hidden-import battery
+          --hidden-import bandprobe --hidden-import bots --hidden-import matrix
+          --hidden-import robot_ui
+          droid_commander.py
+      - name: Selftest built binary
+        run: |
+          export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
+          chmod +x dist/BotCommander
+          ./dist/BotCommander --selftest
+          cat selftest_log.txt
+          cat selftest_result.txt
+          v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
+          test "$(cat selftest_result.txt)" = "OK $v"
+      - name: Build .deb, Arch package, AppImage and tarball
+        run: bash packaging/linux/package.sh dist/BotCommander
+      - name: Test Linux update swap helper
+        run: |
+          d="${RUNNER_TEMP}/install"
+          mkdir -p "$d"
+          echo old > "$d/BotCommander"
+          echo new > "${RUNNER_TEMP}/newbin"
+          chmod +x "$d/BotCommander" "${RUNNER_TEMP}/newbin"
+          script=$(python -c "import updater; print(updater.write_swap_script('${RUNNER_TEMP}/newbin', '$d/BotCommander', [999999], 'v0.0.1', platform='linux'))")
+          bash "$script"
+          sleep 2
+          cat "${TMPDIR:-/tmp}/BotCommanderUpdate.log"
+          grep -q '^OK v0.0.1' "${TMPDIR:-/tmp}/BotCommanderUpdate.log"
+          test "$(cat "$d/BotCommander")" = "new"
+      - name: Check package contents
+        run: |
+          set -e
+          v=$(grep -oP '^VERSION = "\K[^"]+' droid_commander.py)
+          test -f "dist/linux/BotCommander-${v}-x86_64.AppImage"
+          test -f dist/linux/BotCommander-linux-x86_64.tar.gz
+          test -f "dist/linux/bot-commander_${v}_amd64.deb"
+          test -f "dist/linux/bot-commander-${v}-1-x86_64.pkg.tar.zst"
+          test -f dist/linux/PKGBUILD
+          test -f dist/linux/bot-commander.install
+          dpkg-deb -c "dist/linux/bot-commander_${v}_amd64.deb" | grep -q usr/bin/bot-commander
+          dpkg-deb -c "dist/linux/bot-commander_${v}_amd64.deb" | grep -q 99-bot-commander.rules
+          tar -tzf dist/linux/BotCommander-linux-x86_64.tar.gz | grep -q BotCommander
+          grep -q "pkgver=${v}" dist/linux/PKGBUILD
+          zstd -d -c "dist/linux/bot-commander-${v}-1-x86_64.pkg.tar.zst" | tar -t | grep -q usr/bin/bot-commander
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BotCommander-linux
+          path: |
+            dist/linux/BotCommander-*-x86_64.AppImage
+            dist/linux/BotCommander-linux-x86_64.tar.gz
+            dist/linux/bot-commander_*.deb
+            dist/linux/bot-commander-*-x86_64.pkg.tar.zst
+            dist/linux/PKGBUILD
+            dist/linux/bot-commander.install

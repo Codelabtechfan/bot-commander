@@ -1,9 +1,19 @@
-"""Update checker for Bot Commander. Never touches %APPDATA% save data; only replaces the .exe file."""
-import json, ntpath, os, re, subprocess, sys, tempfile, threading, urllib.request
+"""Update checker for Bot Commander.
+
+Never touches save data. On Windows it replaces the .exe; on Linux it replaces
+a portable AppImage or tarball binary. System packages (.deb / pacman) are not
+overwritten — the releases page is opened instead so you can install the new
+package with your package manager.
+"""
+import json, ntpath, os, posixpath, re, shutil, subprocess, sys, tarfile, tempfile, threading, urllib.request
 
 REPO = "Codelabtechfan/bot-commander"
 API = "https://api.github.com/repos/%s/releases/latest" % REPO
-ASSET = "BotCommander.exe"
+ASSET = "BotCommander.exe"  # Windows default; pick_asset chooses per platform
+
+PREFERRED_WINDOWS_ASSETS = ("BotCommander.exe", "DroidCommander.exe")
+LINUX_APPIMAGE_SUFFIXES = (".appimage",)
+LINUX_TARBALL_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".tar.zst")
 
 
 def parse_version(v):
@@ -15,21 +25,96 @@ def is_newer(remote, local):
     return parse_version(remote) > parse_version(local)
 
 
-PREFERRED_ASSETS = ("BotCommander.exe", "DroidCommander.exe")
+def normalize_platform(platform=None):
+    p = (platform or sys.platform).lower()
+    if p in ("win32", "windows", "nt"):
+        return "windows"
+    if p.startswith("linux"):
+        return "linux"
+    return p
 
 
-def pick_asset(assets):
-    """Choose the exe download from a release's asset list.
+def current_install_path():
+    """The file the user actually launched (AppImage path if wrapped)."""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage and os.path.isfile(appimage):
+        return os.path.abspath(appimage)
+    if getattr(sys, "frozen", False):
+        return os.path.abspath(sys.executable)
+    return None
 
-    Prefers BotCommander.exe, then the older DroidCommander.exe name so a
-    v1.4.7 install can still pick the new file if both are ever attached.
+
+def install_kind(path=None):
+    """source, appimage, user, or system."""
+    path = path or current_install_path()
+    if not path:
+        return "source"
+    low = path.replace("\\", "/").lower()
+    if low.endswith(".appimage") or os.environ.get("APPIMAGE"):
+        return "appimage"
+    for prefix in ("/usr/", "/opt/bot-commander", "/opt/BotCommander", "/bin/"):
+        if path.startswith(prefix):
+            return "system"
+    return "user"
+
+
+def preferred_linux_kind(path=None):
+    return "appimage" if install_kind(path) == "appimage" else "tarball"
+
+
+def _name(asset):
+    return (asset or {}).get("name") or ""
+
+
+def _is_linux_tarball(name):
+    n = name.lower()
+    if ".pkg.tar." in n or n.endswith(".deb"):
+        return False
+    if not any(n.endswith(s) for s in LINUX_TARBALL_SUFFIXES):
+        return False
+    return "linux" in n or "botcommander" in n.replace("-", "").replace("_", "")
+
+
+def pick_asset(assets, platform=None, kind=None):
+    """Choose the download for this platform from a release's asset list.
+
+    Windows prefers BotCommander.exe, then the older DroidCommander.exe name
+    so a v1.4.7 install can still pick the new file.
+    Linux prefers an AppImage when the user is already running one, otherwise
+    the portable tarball. .deb / .pkg.tar.zst are never chosen for in-app
+    self-update (those need a package manager).
     """
-    exes = [a for a in assets or [] if a.get("name", "").lower().endswith(".exe")]
-    lower = {a["name"].lower(): a for a in exes}
-    for name in PREFERRED_ASSETS:
-        if name.lower() in lower:
-            return lower[name.lower()]
-    return exes[0] if exes else None
+    assets = list(assets or [])
+    plat = normalize_platform(platform)
+    if plat == "windows":
+        exes = [a for a in assets if _name(a).lower().endswith(".exe")]
+        lower = {_name(a).lower(): a for a in exes}
+        for name in PREFERRED_WINDOWS_ASSETS:
+            if name.lower() in lower:
+                return lower[name.lower()]
+        return exes[0] if exes else None
+
+    if plat == "linux":
+        kind = kind or preferred_linux_kind()
+        appimages = [a for a in assets if _name(a).lower().endswith(".appimage")]
+        tarballs = [a for a in assets if _is_linux_tarball(_name(a))]
+
+        def _prefer(cands, hints):
+            if not cands:
+                return None
+            for h in hints:
+                for a in cands:
+                    if h in _name(a).lower():
+                        return a
+            return cands[0]
+
+        if kind == "appimage":
+            picked = _prefer(appimages, ("x86_64", "amd64"))
+            return picked or _prefer(tarballs, ("linux", "x86_64"))
+        picked = _prefer(tarballs, ("linux-x86_64.tar.gz", "linux", "x86_64"))
+        return picked or _prefer(appimages, ("x86_64", "amd64"))
+
+    return None
 
 
 class Updater:
@@ -42,6 +127,7 @@ class Updater:
         self.progress = 0.0
         self.error = ""
         self.dismissed = False
+        self.bat = None
 
     def check(self):
         if self.status in ("checking", "downloading"):
@@ -62,7 +148,7 @@ class Updater:
             self.status, self.error = "offline", str(e)
 
     def can_self_update(self):
-        return getattr(sys, "frozen", False) and os.name == "nt"
+        return install_kind() in ("appimage", "user")
 
     def update_now(self):
         if not self.asset or self.status == "downloading":
@@ -75,8 +161,19 @@ class Updater:
 
     def _download(self):
         try:
-            exe = os.path.abspath(sys.executable)
-            tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s.exe" % re.sub(r"[^0-9.]", "", self.latest or "new"))
+            target = current_install_path()
+            if not target:
+                raise IOError("cannot locate the running app to replace")
+            name = _name(self.asset)
+            ver = re.sub(r"[^0-9.]", "", self.latest or "new") or "new"
+            low = name.lower()
+            if low.endswith(".appimage"):
+                tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s.AppImage" % ver)
+            elif any(low.endswith(s) for s in LINUX_TARBALL_SUFFIXES):
+                tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s%s" % (ver, ".tar.gz" if low.endswith((".tar.gz", ".tgz")) else low[low.rfind(".tar"):]))
+            else:
+                ext = os.path.splitext(name)[1] or ".exe"
+                tmp = os.path.join(tempfile.gettempdir(), "BotCommander_update_%s%s" % (ver, ext))
             req = urllib.request.Request(self.asset["browser_download_url"], headers={"User-Agent": "BotCommander"})
             with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
                 total = int(r.headers.get("Content-Length") or self.asset.get("size") or 0)
@@ -90,27 +187,59 @@ class Updater:
                         self.progress = done / total
             if total and os.path.getsize(tmp) != total:
                 raise IOError("download incomplete")
-            self.bat = write_swap_script(tmp, exe, sorted({os.getpid(), os.getppid()}), self.latest)
+            if any(low.endswith(s) for s in LINUX_TARBALL_SUFFIXES):
+                tmp = extract_linux_binary(tmp)
+            try:
+                os.chmod(tmp, 0o755)
+            except Exception:
+                pass
+            self.bat = write_swap_script(tmp, target, sorted({os.getpid(), os.getppid()}), self.latest)
             self.status = "ready"
         except Exception as e:
             self.status, self.error = "error", str(e)
 
     def restart_into_update(self):
-        """Launch the helper (it waits for us to exit, swaps the exe, relaunches). Caller must then quit."""
-        subprocess.Popen(["cmd", "/c", self.bat], creationflags=0x08000000 | 0x00000200, close_fds=True,
-                         cwd=tempfile.gettempdir(), env=clean_env())
+        """Launch the helper (it waits for us to exit, swaps the file, relaunches). Caller must then quit."""
+        if normalize_platform() == "windows":
+            subprocess.Popen(["cmd", "/c", self.bat], creationflags=0x08000000 | 0x00000200, close_fds=True,
+                             cwd=tempfile.gettempdir(), env=clean_env())
+        else:
+            subprocess.Popen(["bash", self.bat], start_new_session=True, close_fds=True,
+                             cwd=tempfile.gettempdir(), env=clean_env())
+
+
+def extract_linux_binary(archive_path):
+    """Pull the BotCommander / bot-commander binary out of a portable tarball."""
+    dest = os.path.join(tempfile.gettempdir(), "BotCommander_update_bin")
+    with tarfile.open(archive_path, "r:*") as tf:
+        members = [m for m in tf.getmembers() if m.isfile() and posixpath.basename(m.name) in ("BotCommander", "bot-commander")]
+        if not members:
+            raise IOError("archive has no BotCommander binary")
+        # Prefer the real binary over a tiny symlink-resolved name
+        members.sort(key=lambda m: m.size, reverse=True)
+        member = members[0]
+        if ".." in posixpath.normpath(member.name).split("/"):
+            raise IOError("unsafe path in archive")
+        src = tf.extractfile(member)
+        if src is None:
+            raise IOError("could not read binary from archive")
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(src, out)
+    os.chmod(dest, 0o755)
+    return dest
 
 
 def clean_env(env=None):
-    """Environment without PyInstaller's onefile vars / old _MEI paths, so the relaunched exe extracts afresh."""
+    """Environment without PyInstaller's onefile vars / old _MEI paths, so the relaunched app extracts afresh."""
     env = dict(os.environ if env is None else env)
     for k in list(env):
         ku = k.upper()
         if ku.startswith("_PYI") or ku.startswith("_MEI") or ku in ("_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY"):
             del env[k]
+    sep = ";" if normalize_platform() == "windows" else ":"
     for k in list(env):
-        if k.upper() == "PATH":
-            env[k] = ";".join(p for p in env[k].split(";") if "_MEI" not in p)
+        if k.upper() == "PATH" and env[k]:
+            env[k] = sep.join(p for p in env[k].split(sep) if "_MEI" not in p)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
@@ -123,7 +252,14 @@ def log_path(name=None):
     return os.path.join(tempfile.gettempdir(), name or LOG_NAME)
 
 
-def write_swap_script(new_exe, target_exe, pids, version="?"):
+def write_swap_script(new_exe, target_exe, pids, version="?", platform=None):
+    """Write a helper that waits for our processes, swaps the file, and relaunches."""
+    if normalize_platform(platform) == "windows":
+        return _write_swap_script_windows(new_exe, target_exe, pids, version)
+    return _write_swap_script_linux(new_exe, target_exe, pids, version)
+
+
+def _write_swap_script_windows(new_exe, target_exe, pids, version="?"):
     """Batch helper. Waits for ALL our processes (PyInstaller onefile runs a bootloader parent + python child),
     then swaps the exe with retries for up to ~60 s. Uses ping for delays because 'timeout' fails without a console.
     On failure it copies the new exe next to the old one as BotCommander-new.exe. Logs to %TEMP%."""
@@ -152,6 +288,70 @@ def write_swap_script(new_exe, target_exe, pids, version="?"):
     with open(bat, "w") as f:
         f.write("\r\n".join(lines) + "\r\n")
     return bat
+
+
+def _write_swap_script_linux(new_exe, target_exe, pids, version="?"):
+    """Shell helper. Waits for our PIDs, swaps the binary or AppImage, chmod +x, relaunches.
+    On failure it copies the new file next to the old one as BotCommander-new (or .AppImage)."""
+    if isinstance(pids, int):
+        pids = [pids]
+    d = os.path.dirname(os.path.abspath(target_exe)) or "."
+    if target_exe.lower().endswith(".appimage"):
+        fallback = os.path.join(d, "BotCommander-new.AppImage")
+    else:
+        fallback = os.path.join(d, "BotCommander-new")
+    old = target_exe + ".old"
+    logp = log_path()
+    pid_tests = " || ".join("kill -0 %d 2>/dev/null" % p for p in pids) or "false"
+    def q(s):
+        return "'" + str(s).replace("'", "'\"'\"'") + "'"
+    lines = [
+        "#!/bin/bash",
+        "LOG=%s" % q(logp),
+        "echo START %s > \"$LOG\"" % version,
+        "n=0",
+        "while %s; do" % pid_tests,
+        "  n=$((n+1))",
+        "  if [ \"$n\" -ge 90 ]; then break; fi",
+        "  sleep 1",
+        "done",
+        "echo processes gone after ${n}s >> \"$LOG\"",
+        "sleep 1",
+        "rm -f %s" % q(old),
+        "m=0",
+        "swapped=",
+        "while [ \"$m\" -lt 60 ]; do",
+        "  if mv -f %s %s 2>/dev/null; then" % (q(target_exe), q(old)),
+        "    if mv -f %s %s 2>/dev/null; then" % (q(new_exe), q(target_exe)),
+        "      swapped=ok; break",
+        "    fi",
+        "    mv -f %s %s 2>/dev/null || true" % (q(old), q(target_exe)),
+        "    break",
+        "  fi",
+        "  m=$((m+1))",
+        "  sleep 1",
+        "done",
+        "if [ \"$swapped\" = ok ]; then",
+        "  chmod +x %s 2>/dev/null || true" % q(target_exe),
+        "  rm -f %s" % q(old),
+        "  echo OK %s >> \"$LOG\"" % version,
+        "else",
+        "  cp -f %s %s 2>/dev/null || true" % (q(new_exe), q(fallback)),
+        "  chmod +x %s 2>/dev/null || true" % q(fallback),
+        "  echo FAILED %s \"%s\" >> \"$LOG\"" % (version, fallback),
+        "fi",
+        "sleep 1",
+        "unset ${!_PYI@} ${!_MEI@} 2>/dev/null || true",
+        "export PYINSTALLER_RESET_ENVIRONMENT=1",
+        "cd %s" % q(d),
+        "nohup %s >/dev/null 2>&1 &" % q(target_exe),
+        "rm -f -- \"$0\"",
+    ]
+    sh = os.path.join(tempfile.gettempdir(), "botcommander_update.sh")
+    with open(sh, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(sh, 0o755)
+    return sh
 
 
 def read_last_result(current_version, path=None):
@@ -185,7 +385,7 @@ def read_last_result(current_version, path=None):
         return "The last update didn't finish. Please try Update now again."
     kind, ver, fb = m.groups()
     if kind == "FAILED":
-        return "Update couldn't replace the app. The new version was saved as %s - run that file instead." % (fb or "BotCommander-new.exe")
+        return "Update couldn't replace the app. The new version was saved as %s - run that file instead." % (fb or "BotCommander-new")
     if parse_version(ver) != parse_version(current_version):
         return "Update to %s was installed but you're still on v%s. Close all copies of the app and reopen it." % (ver, current_version)
     return "Updated to v%s!" % current_version
@@ -197,3 +397,9 @@ def cleanup_old():
             os.remove(sys.executable + ".old")
         except Exception:
             pass
+        appimage = os.environ.get("APPIMAGE")
+        if appimage:
+            try:
+                os.remove(appimage + ".old")
+            except Exception:
+                pass

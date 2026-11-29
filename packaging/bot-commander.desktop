@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bot Commander
+Comment=Drive Sphero Star Wars droids and other Sphero robots
+Exec=bot-commander
+Icon=bot-commander
+Terminal=false
+Categories=Game;
+Keywords=sphero;droid;bolt;mini;rvr;bb8;
+StartupNotify=true

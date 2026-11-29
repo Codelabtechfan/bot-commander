@@ -4,7 +4,11 @@ Unofficial fan app to drive and play with Sphero Star Wars droids (BB-8, BB-9E, 
 
 Not made by or connected to Sphero, Disney or Lucasfilm. It uses no movie logos, fonts or sounds.
 
-This used to be called Droid Commander. Your old memories in `%APPDATA%\DroidCommander` are copied into `%APPDATA%\BotCommander` the first time you run this version. The old folder is left alone.
+This used to be called Droid Commander.
+
+**Saves.** On Windows, memories in `%APPDATA%\DroidCommander` are copied into `%APPDATA%\BotCommander` the first time you run this version; the old folder is left alone. On Linux, saves go in `$XDG_CONFIG_HOME/bot-commander` or `~/.config/bot-commander` if that variable is not set. An older `~/.config/BotCommander` or `~/.config/DroidCommander` folder is copied there on first launch and is not deleted.
+
+Every GitHub release includes a Windows exe **and** Linux packages: a Debian `.deb`, an Arch `PKGBUILD` plus a prebuilt `.pkg.tar.zst`, an AppImage, and a portable `.tar.gz`.
 
 ## How to use (Windows 11)
 1. Turn on Bluetooth: Settings > Bluetooth & devices > Bluetooth **On**. Don't pair the robot in Windows; the app connects by itself.
@@ -13,10 +17,44 @@ This used to be called Droid Commander. Your old memories in `%APPDATA%\DroidCom
 4. Double-click `BotCommander.exe`. If Windows SmartScreen pops up, click **More info > Run anyway**.
 5. Press **SCAN**, then click each bot to connect. You can connect up to 4 Star Wars droids at once, plus **one** other Sphero robot. **+ Demo droid** and **+ Demo robot** let you try the screens with no hardware.
 
+## How to use (Linux)
+Builds are x86_64. Pick one:
+
+- **Debian / Ubuntu and similar:** `sudo apt install ./bot-commander_<version>_amd64.deb` (or `sudo dpkg -i` that file, then `sudo apt-get install -f` if it asks for BlueZ). Start **Bot Commander** from the menu, or run `bot-commander`.
+- **Arch / Manjaro and similar:** `sudo pacman -U bot-commander-<version>-1-x86_64.pkg.tar.zst`. Or put `PKGBUILD` and `bot-commander.install` in a folder and run `makepkg -si` (it downloads the portable tarball from the same release).
+- **AppImage:** `chmod +x BotCommander-<version>-x86_64.AppImage` and run it. No install needed.
+- **Portable tarball:** unpack `BotCommander-linux-x86_64.tar.gz` and run `./BotCommander`. `./install.sh` copies it to `~/.local/bin/bot-commander` and adds a menu entry.
+
+### Bluetooth and udev on Linux
+The robots talk Bluetooth Low Energy through BlueZ. You do **not** pair them in the GNOME/KDE Bluetooth settings; the app connects by itself. Close the official Sphero app on any phone first.
+
+1. Install BlueZ and start the service:
+
+       Debian/Ubuntu:  sudo apt install bluez
+                       sudo systemctl enable --now bluetooth
+       Arch:           sudo pacman -S bluez bluez-utils
+                       sudo systemctl enable --now bluetooth
+
+2. Add your user to the `bluetooth` group, then **log out and back in**:
+
+       sudo usermod -aG bluetooth "$USER"
+
+3. The `.deb` and Arch packages already install udev rules for USB Bluetooth adapters. For the AppImage or tarball, install them once:
+
+       sudo cp udev/99-bot-commander.rules /etc/udev/rules.d/
+       sudo udevadm control --reload-rules
+       sudo udevadm trigger
+
+   (The rule file is inside the tarball; the same file is in the repo at `packaging/linux/99-bot-commander.rules`.)
+
+4. Wake the robot, keep it close, and press **SCAN**.
+
+If SCAN finds nothing: check `bluetoothctl show` says the adapter is on, that you have logged out since joining the group (`groups` should list `bluetooth`), and that no phone is still holding the robot.
+
 ## Star Wars droids
 The droid screens, moods, levels, friendships, recordings, Data Cubes, idle animations, Force Band droid control and the Probe band button work as they did in Droid Commander. Keyboard and controller keybinds are the same, and you can still change them under **Keybinds**.
 
-Droid keybinds and memories are saved in `%APPDATA%\BotCommander` (copied from the old folder on first launch).
+Droid keybinds and memories are saved in the folder described under **Saves** above.
 
 ## Other Sphero robots
 Each model has its own screen and only shows what that robot actually has.
@@ -48,9 +86,11 @@ Real-band support is still experimental, and the Probe band button is still on t
 Every supported bot, including the Star Wars droids, streams the sensors it has. Press **F8** (or the Sensors tab on a Sphero robot screen) for live readings: accelerometer, gyroscope, IMU orientation, locator, velocity, battery and collisions. Compass, ambient light and IR are shown on BOLT / BOLT+. The colour sensor is shown on RVR. Sensors a model does not have are greyed out. This only reads values; it does not change how droids behave.
 
 ## Updates
-When a new version comes out, a green banner pops up. Click **Update now**, then **Restart & update**. You can also click **Check for updates**. If you still have Droid Commander 1.4.7, it can find this release through GitHub's repo redirect.
+When a new version comes out, a green banner pops up. Click **Update now**, then **Restart & update**. You can also click **Check for updates**. The updater downloads the file for your platform (the `.exe` on Windows, the AppImage if you are running one, or the portable Linux tarball otherwise). Existing 1.4.7 Windows installs can still find releases through GitHub's repo redirect.
 
-If an update ever fails, the new version is saved next to the old one as `BotCommander-new.exe`.
+If you installed the Linux `.deb` or Arch package, **Update now** opens the releases page so you can install the new package with `apt` or `pacman`. Those copies live in `/usr` and are not overwritten in place.
+
+If an update ever fails, the new version is saved next to the old one as `BotCommander-new.exe` (Windows), `BotCommander-new.AppImage`, or `BotCommander-new`.
 
 ## Problems?
-Click **Debug log** to see what the app is doing. **Open folder** opens `%APPDATA%\BotCommander`; send `log.txt` from there if something isn't working. Crashes are saved in `crash.txt`.
+Click **Debug log** to see what the app is doing. **Open folder** opens the saves folder (`%APPDATA%\BotCommander` on Windows, `~/.config/bot-commander` on Linux). Send `log.txt` from there if something isn't working. Crashes are saved in `crash.txt`.
