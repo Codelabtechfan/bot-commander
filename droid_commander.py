@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.9"
+VERSION = "1.7.0"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -97,6 +97,18 @@ def log(msg):
             _alog.i("BotCommander", str(msg)[:4000])
         except Exception:
             pass
+
+
+_rate_logs = {}
+
+
+def log_rate(key, msg, interval=2.0):
+    """Write a Debug log line at most once per interval for a given key."""
+    now = time.time()
+    last = _rate_logs.get(key, 0)
+    if now - last >= interval:
+        _rate_logs[key] = now
+        log(msg)
 
 
 _crash_fh = None
@@ -488,25 +500,65 @@ class FreshBleakAdapter:
         # sphero_edu.py:119). All JNI is hopped to the BLE HandlerThread.
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="bleak-loop")
         self._thread.start()
+        self._link_down = False
+        self._loop_beat = time.time()
+        self._writes_ok = 0
+        self._write_log_t = time.time()
+
+        def _arm_beat():
+            self._loop_beat = time.time()
+            try:
+                self._loop.call_later(1.0, _arm_beat)
+            except Exception:
+                pass
+
+        try:
+            self._loop.call_soon_threadsafe(_arm_beat)
+        except Exception:
+            pass
+
+        def _on_disconnected(*_a, **_k):
+            self._link_down = True
+            log("[ble] DISCONNECTED %s (onConnectionStateChange / bleak callback)" % address)
+            try:
+                breadcrumb("ble: disconnected %s" % address)
+            except Exception:
+                pass
+
         breadcrumb("connect: constructing BleakClient %s" % address)
 
         def _make_client():
-            try:
-                return bleak.BleakClient(address, timeout=10.0, winrt={"use_cached_services": False})
-            except TypeError:
-                return bleak.BleakClient(address, timeout=10.0)
+            tries = [
+                dict(timeout=10.0, disconnected_callback=_on_disconnected, winrt={"use_cached_services": False}),
+                dict(timeout=10.0, disconnected_callback=_on_disconnected),
+                dict(timeout=10.0, winrt={"use_cached_services": False}),
+                dict(timeout=10.0),
+            ]
+            last = None
+            for kw in tries:
+                try:
+                    return bleak.BleakClient(address, **kw)
+                except TypeError as e:
+                    last = e
+            raise last or TypeError("BleakClient constructor failed")
 
         if is_android():
             from android_bleak import run_on_ble_handler
             self._dev = run_on_ble_handler(_make_client)
         else:
             self._dev = _make_client()
+        if hasattr(self._dev, "set_disconnected_callback"):
+            try:
+                self._dev.set_disconnected_callback(_on_disconnected)
+            except Exception as e:
+                log("[ble] set_disconnected_callback: %r" % e)
         breadcrumb("connect: BleakClient.connect() %s" % address)
         try:
             self._exec(self._dev.connect(), 25)
             time.sleep(0.8)  # let Windows finish service discovery
             svcs = self._dev.services
             uuids = {c.uuid.lower() for sv in svcs for c in sv.characteristics}
+            self._link_down = False
             log("[ble] %s connected, %d characteristics discovered" % (address, len(uuids)))
             for sv in svcs:
                 for c in sv.characteristics:
@@ -524,17 +576,65 @@ class FreshBleakAdapter:
             self.close(True)
             raise
 
-    def _exec(self, coro, timeout=15):
+    def _exec(self, coro, timeout=8):
         import asyncio
+        t0 = time.time()
+        if not self._thread.is_alive():
+            log("[ble] STALL: bleak loop thread is dead")
+            raise RuntimeError("bleak loop thread is dead")
+        age = time.time() - getattr(self, "_loop_beat", time.time())
+        if age > 5:
+            log("[ble] STALL: asyncio loop beat is %.1fs old" % age)
         with self._lock:
-            return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+            fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            try:
+                return fut.result(timeout)
+            except Exception as e:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+                log("[ble] _exec failed after %.2fs (timeout=%s): %s" % (
+                    time.time() - t0, timeout, format_ble_error(e)))
+                raise
+
+    def is_link_up(self):
+        if getattr(self, "_link_down", False):
+            return False
+        now = time.time()
+        if now - getattr(self, "_ic_t", 0) < 1.0:
+            return True
+        self._ic_t = now
+        try:
+            dev = getattr(self, "_dev", None)
+            if dev is None:
+                return False
+            ic = getattr(dev, "is_connected", None)
+            if callable(ic):
+                ok = bool(ic())
+            elif ic is not None:
+                ok = bool(ic)
+            else:
+                return True
+            if not ok:
+                self._link_down = True
+                log("[ble] is_connected became False")
+                return False
+        except Exception as e:
+            log("[ble] is_connected check: %r" % e)
+        return True
+
+    def loop_age(self):
+        return time.time() - getattr(self, "_loop_beat", time.time())
 
     def close(self, disconnect=True):
-        if disconnect:
+        if disconnect and not getattr(self, "_link_down", False):
             try:
                 self._exec(self._dev.disconnect(), 8)
             except Exception as e:
                 log("[ble] disconnect: %r" % e)
+        elif disconnect:
+            log("[ble] close skipped GATT disconnect (already down)")
         try:
             self._loop.call_soon_threadsafe(self._loop.stop); self._thread.join(5); self._loop.close()
         except Exception:
@@ -551,10 +651,15 @@ class FreshBleakAdapter:
 
     def write(self, uuid, data):
         n = len(data) if data is not None else 0
-        log("[ble] write %s len=%d" % (uuid, n))
         try:
-            self._exec(self._write_char(uuid, data), 15)
-            log("[ble] write ok %s len=%d" % (uuid, n))
+            self._exec(self._write_char(uuid, data), 5)
+            self._writes_ok = getattr(self, "_writes_ok", 0) + 1
+            now = time.time()
+            if now - getattr(self, "_write_log_t", 0) >= 2.0:
+                log("[ble] write ok %s len=%d (%d writes in last %.1fs)" % (
+                    uuid, n, self._writes_ok, now - getattr(self, "_write_log_t", now)))
+                self._writes_ok = 0
+                self._write_log_t = now
         except Exception as e:
             log("[ble] write FAILED %s len=%d: %s" % (uuid, n, format_ble_error(e)))
             raise
@@ -579,7 +684,10 @@ class FreshBleakAdapter:
         else:
             response = "write" in props if (is_android() and props) else True
         if is_android():
-            log("[ble] write plan %s props=%s response=%s" % (uuid, props, response))
+            now = time.time()
+            if now - getattr(self, "_plan_log_t", 0) >= 2.0:
+                log("[ble] write plan %s props=%s response=%s" % (uuid, props, response))
+                self._plan_log_t = now
         await self._dev.write_gatt_char(uuid, data, response)
 
 
@@ -607,6 +715,26 @@ class RealDroid:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._t = None
+        self._last_drive_sent = 0.0
+        self._last_cmd_ok = 0.0
+        self._link_lost = False
+        self.needs_reconnect = False
+        self.reconnect_started = False
+
+    def _enqueue(self, item):
+        """Cap the command queue and drop the oldest item when full (latest-wins)."""
+        q = self._q
+        dropped = 0
+        while q.qsize() >= 20:
+            try:
+                q.get_nowait()
+                dropped += 1
+            except queue.Empty:
+                break
+        if dropped:
+            log("[%s] command queue overflow, dropped %d stale cmd(s), depth now %d" % (
+                self.name, dropped, q.qsize()))
+        q.put(item)
 
     def connect(self, timeout=40, attempts=5, status=None):
         """Connect with retries + backoff. Cleans up a stale/failed BLE link before each retry."""
@@ -658,37 +786,41 @@ class RealDroid:
 
     def drive(self, heading, speed):
         self._drive = (int(heading) % 360, int(max(-255, min(255, speed))))
-        if abs(speed) >= 8 or getattr(self, "_logged_drive", None) != self._drive:
+        now = time.time()
+        last = getattr(self, "_logged_drive", None)
+        stopped = self._drive[1] == 0 and last and last[1] != 0
+        if stopped or now - getattr(self, "_logged_drive_t", 0) >= 1.0:
             log("[%s] UI drive heading=%d speed=%d" % (self.name, self._drive[0], self._drive[1]))
             self._logged_drive = self._drive
+            self._logged_drive_t = now
 
     def restabilize(self):
-        self._q.put(("restabilize", None))
+        self._enqueue(("restabilize", None))
 
     def emote(self, label):
-        self._q.put(("emote", label))
+        self._enqueue(("emote", label))
 
     def dome_to(self, angle):
-        self._q.put(("dome", angle))
+        self._enqueue(("dome", angle))
 
     def set_stance(self, s):
-        self._q.put(("stance", s))
+        self._enqueue(("stance", s))
 
     def lights(self, rgb):
-        self._q.put(("led", rgb))
+        self._enqueue(("led", rgb))
 
     def aim(self, arg):
         log("[%s] UI aim %r" % (self.name, arg))
-        self._q.put(("aim", arg))
+        self._enqueue(("aim", arg))
 
     def set_volume(self, v):
-        self.volume = v; self._q.put(("volume", v))
+        self.volume = v; self._enqueue(("volume", v))
 
     def set_onboard_idle(self, on):
-        self._q.put(("idle_anim", bool(on)))
+        self._enqueue(("idle_anim", bool(on)))
 
     def deep_sleep(self):
-        self._q.put(("deep_sleep", None))
+        self._enqueue(("deep_sleep", None))
         if self._t:
             self._t.join(10)
 
@@ -697,13 +829,13 @@ class RealDroid:
 
     def matrix_cmd(self, cmd):
         log("[%s] UI matrix %r" % (self.name, cmd if not isinstance(cmd, (bytes, bytearray)) else type(cmd)))
-        self._q.put(("matrix", cmd))
+        self._enqueue(("matrix", cmd))
 
     def compass_calibrate(self):
-        self._q.put(("compass", None))
+        self._enqueue(("compass", None))
 
     def ir_send(self, channel, intensity=32):
-        self._q.put(("ir_send", (int(channel), int(intensity))))
+        self._enqueue(("ir_send", (int(channel), int(intensity))))
 
     def _ir_msg(self, args, kwargs):
         ch = None
@@ -753,7 +885,9 @@ class RealDroid:
             with SpheroEduAPI(self.toy) as api:
                 breadcrumb("connect: SpheroEduAPI connected %s" % self.name)
                 log("[%s] connected + woken (toy class %s.%s)" % (self.name, type(self.toy).__module__, type(self.toy).__name__))
+                self._patch_toy_timeouts()
                 self._wake_up()
+                self._install_sleep_listeners()
                 self._read_info()
                 self.api, self.Color = api, Color
                 try:
@@ -765,7 +899,7 @@ class RealDroid:
                         now_c = time.time()
                         if now_c - getattr(self, "_last_restabilize", 0) > 1.0:
                             self._last_restabilize = now_c
-                            self._q.put(("restabilize", None))
+                            self._enqueue(("restabilize", None))
                     api.register_event(EventType.on_collision, _on_col)
                     for ev_, k_ in ((EventType.on_freefall, "pickup"), (EventType.on_landing, "putdown"), (EventType.on_gyro_max, "spin")):
                         api.register_event(ev_, (lambda *_, k_=k_: getattr(self, "on_sensor", None) and self.on_sensor(k_)))
@@ -781,29 +915,73 @@ class RealDroid:
                     pass
                 self._safe(lambda: api.set_main_led(Color(0, 120, 255)))
                 self.connected = True
+                self._link_lost = False
+                self.needs_reconnect = False
                 self._ready.set()
                 breadcrumb("idle")
                 last_batt = 0
+                last_ka = time.time()
+                last_qlog = 0
+                self._last_cmd_ok = time.time()
+                self._last_drive_sent = 0.0
                 while not self._stop.is_set():
+                    now = time.time()
+                    if not self._link_ok():
+                        log("[%s] BLE link lost (disconnect)" % self.name)
+                        self._link_lost = True
+                        self.error = self.error or "BLE disconnected"
+                        break
+                    ad = getattr(self.toy, "_Toy__adapter", None)
+                    if ad is not None and hasattr(ad, "loop_age"):
+                        age = ad.loop_age()
+                        if age > 5:
+                            log("[%s] STALL: bleak loop beat is %.1fs old" % (self.name, age))
+                    if is_android() and now - getattr(self, "_ht_check", 0) > 2.0:
+                        self._ht_check = now
+                        try:
+                            from android_bleak import ble_handler_stats
+                            st = ble_handler_stats()
+                            if st.get("age", 0) > 5:
+                                log("[%s] STALL: BLE HandlerThread beat is %.1fs old, pending=%s" % (
+                                    self.name, st.get("age"), st.get("pending")))
+                            elif st.get("pending", 0) > 8:
+                                log("[%s] HandlerThread queue depth=%s" % (self.name, st.get("pending")))
+                        except Exception:
+                            pass
                     try:
                         cmd = self._q.get(timeout=0.05)
                         self._do(cmd)
                     except queue.Empty:
                         pass
+                    now = time.time()
                     if self._drive != self._sent:
                         h, s = self._drive
-                        self._safe(lambda: self._send_drive(h, s), "drive %d@%d" % (s, h))
-                        self._sent = (h, s)
-                    if int(time.time() * 2) % 2 == 0:
+                        stop = (s == 0 and self._sent is not None and self._sent[1] != 0)
+                        if stop or (now - self._last_drive_sent) >= 0.07:
+                            self._last_drive_sent = now
+                            self._safe(lambda hh=h, ss=s: self._send_drive(hh, ss), "drive %d@%d" % (s, h))
+                            self._sent = (h, s)
+                    if now - getattr(self, "_last_dist", 0) > 0.5:
+                        self._last_dist = now
                         try:
                             self.distance = (api.get_distance() or 0) / 100.0  # cm -> m
                         except Exception:
                             pass
-                    if time.time() - last_batt > 15:
-                        last_batt = time.time()
-                        self._read_battery()
-                    if time.time() - getattr(self, "_last_sens", 0) > 0.15:
-                        self._last_sens = time.time()
+                    if now - last_batt > 15:
+                        last_batt = now
+                        self._safe(self._read_battery, "battery")
+                    # Periodic keep-alive (also if we have been idle ~12s). Safe on all platforms.
+                    if now - last_ka >= 15 or (now - last_ka >= 12 and now - self._last_cmd_ok >= 10):
+                        last_ka = now
+                        self._safe(self._keep_alive, "keep-alive")
+                    if now - last_qlog >= 10:
+                        last_qlog = now
+                        link = self._link_ok()
+                        log("[%s] queue depth=%d drive=%s sent=%s link=%s errors=%d last_ok=%.1fs" % (
+                            self.name, self._q.qsize(), self._drive, self._sent, link, self.errors,
+                            now - self._last_cmd_ok))
+                    if now - getattr(self, "_last_sens", 0) > 0.15:
+                        self._last_sens = now
                         self._read_sensors()
                 self._safe(lambda: api.stop_roll())
         except Exception as e:
@@ -812,7 +990,12 @@ class RealDroid:
             log("droid thread error %s: %s" % (self.name, self.error))
             log("droid thread traceback: " + traceback.format_exc())
         finally:
+            was_connected = self.connected
             self.connected = False
+            if was_connected and not self._stop.is_set():
+                self.needs_reconnect = True
+                log("[%s] unexpected session end (link_lost=%s error=%s); will auto-reconnect" % (
+                    self.name, self._link_lost, self.error))
             self._ready.set()
 
     def _safe(self, fn, what="cmd"):
@@ -820,13 +1003,113 @@ class RealDroid:
         try:
             r = fn()
             dt = time.time() - t0
-            if what != "drive" or dt > 1:
+            self._last_cmd_ok = t0 + dt
+            if not str(what).startswith("drive") or dt > 1:
                 log("[%s] %s ok (%.2fs)" % (self.name, what, dt))
             return r
         except Exception as e:
             self.errors += 1
             self.last_error = "%s: %s" % (what, (str(e) or type(e).__name__)[:80])
             log("[%s] %s FAILED after %.2fs: %s" % (self.name, what, time.time() - t0, traceback.format_exc()))
+
+    def _patch_toy_timeouts(self, timeout=2.0):
+        """Shorter per-command waits so a missed Sphero reply cannot stall drive for 10s.
+
+        spherov2's packet thread is not blocked by _wait_packet (the caller
+        thread waits on a Future). Timed-out Futures stay in __waiting until a
+        late reply arrives; a shorter timeout just unblocks the worker sooner.
+        """
+        t = self.toy
+        if getattr(t, "_bc_timeouts_patched", False):
+            return
+        orig = getattr(t, "_wait_packet", None)
+        if orig is None:
+            return
+        name = self.name
+
+        def _wait(key, timeout=timeout, check_error=False, _orig=orig):
+            if timeout is None or timeout > 2.0:
+                timeout = 2.0
+            t0 = time.time()
+            try:
+                return _orig(key, timeout=timeout, check_error=check_error)
+            except Exception as e:
+                log("[%s] command timeout after %.2fs key=%s: %s" % (
+                    name, time.time() - t0, key, "%s: %s" % (type(e).__name__, e)))
+                raise
+
+        try:
+            t._wait_packet = _wait
+            t._bc_timeouts_patched = True
+            log("[%s] per-command timeout set to %.1fs" % (self.name, timeout))
+        except Exception as e:
+            log("[%s] could not patch _wait_packet: %r" % (self.name, e))
+
+    def _install_sleep_listeners(self):
+        t = self.toy
+        if getattr(t, "_bc_sleep_listeners", False):
+            return
+
+        def _will(*_a, **_k):
+            log("[%s] will_sleep notify — queueing re-wake" % self.name)
+            self._enqueue(("rewake", None))
+
+        def _did(*_a, **_k):
+            log("[%s] did_sleep notify — queueing re-wake" % self.name)
+            self._enqueue(("rewake", None))
+
+        try:
+            if hasattr(t, "add_will_sleep_notify_listener"):
+                t.add_will_sleep_notify_listener(_will)
+                log("[%s] registered will_sleep listener" % self.name)
+            if hasattr(t, "add_did_sleep_notify_listener"):
+                t.add_did_sleep_notify_listener(_did)
+                log("[%s] registered did_sleep listener" % self.name)
+            t._bc_sleep_listeners = True
+        except Exception as e:
+            log("[%s] sleep listeners: %r" % (self.name, e))
+
+    def _keep_alive(self):
+        t = self.toy
+        qsz = self._q.qsize()
+        last = time.time() - getattr(self, "_last_cmd_ok", 0)
+        log("[%s] keep-alive (queue depth=%d, last ok %.1fs ago, drive=%s)" % (
+            self.name, qsz, last, self._drive))
+        if is_android():
+            try:
+                from android_bleak import ble_handler_stats
+                st = ble_handler_stats()
+                log("[%s] HandlerThread pending=%s beat_age=%.2fs" % (
+                    self.name, st.get("pending"), st.get("age", -1)))
+            except Exception:
+                pass
+        ad = getattr(self.toy, "_Toy__adapter", None)
+        if ad is not None:
+            age = ad.loop_age() if hasattr(ad, "loop_age") else -1
+            link = ad.is_link_up() if hasattr(ad, "is_link_up") else "?"
+            log("[%s] bleak loop beat_age=%.2fs link=%s" % (self.name, age, link))
+        if hasattr(t, "ping"):
+            t.ping()
+        elif hasattr(t, "get_battery_voltage"):
+            t.get_battery_voltage()
+        elif hasattr(t, "wake"):
+            t.wake()
+        else:
+            raise RuntimeError("no keep-alive command on this toy")
+        # When idle, also wake so BOLT inactivity sleep cannot arm unnoticed.
+        if (self._drive[1] if self._drive else 0) == 0 and hasattr(t, "wake") and hasattr(t, "ping"):
+            t.wake()
+        log("[%s] keep-alive ok" % self.name)
+
+    def _link_ok(self):
+        if getattr(self, "_link_lost", False):
+            return False
+        ad = getattr(self.toy, "_Toy__adapter", None)
+        if ad is None:
+            return False
+        if hasattr(ad, "is_link_up"):
+            return bool(ad.is_link_up())
+        return True
 
     def _apply_stabilization(self):
         """Re-enable the full control system. Safe to call after aim, a bump, or a tip cut."""
@@ -884,7 +1167,7 @@ class RealDroid:
                 self.api.set_speed(s)
 
     def diagnose(self):
-        self._q.put(("diag", None))
+        self._enqueue(("diag", None))
 
     def _read_info(self):
         t = self.toy
@@ -937,6 +1220,10 @@ class RealDroid:
         api, Color = self.api, self.Color
         kind, arg = cmd
         log("[%s] command: %s %s" % (self.name, kind, arg))
+        if kind == "rewake":
+            log("[%s] sleep handler running re-wake" % self.name)
+            self._wake_up()
+            return
         if kind == "diag":
             t = self.toy
             log("[%s] ==== MOTOR TEST start (class %s, battery %s) ====" % (self.name, type(t).__name__, getattr(self, "battery_label", "?")))
@@ -2323,8 +2610,35 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             if frame % 600 == 0:
                 x.p.save()
             if not isinstance(x.d, MockDroid) and not x.d.connected:
-                x.p.save(); brains().remove(x); state["busy_addrs"].discard(getattr(x, "key", None))
-                state["status"] = "Lost connection to %s." % x.d.name
+                if getattr(x.d, "needs_reconnect", False) and not getattr(x.d, "reconnect_started", False):
+                    x.d.reconnect_started = True
+                    x.p.save()
+                    state["status"] = "Lost connection to %s. Reconnecting..." % x.d.name
+                    log("auto-reconnect starting for %s" % x.d.name)
+
+                    def _re(d=x.d, name=x.d.name):
+                        try:
+                            d.needs_reconnect = False
+                            d._link_lost = False
+                            ok = d.connect(status=lambda m: state.__setitem__("status", m), attempts=3)
+                            if ok:
+                                state["status"] = "Reconnected to %s." % name
+                                log("auto-reconnect ok %s" % name)
+                            else:
+                                d.needs_reconnect = False
+                                state["status"] = "Lost connection to %s (reconnect failed)." % name
+                                log("auto-reconnect failed %s" % name)
+                        except Exception as e:
+                            d.needs_reconnect = False
+                            log("auto-reconnect error: " + traceback.format_exc())
+                            state["status"] = "Lost connection to %s: %s" % (name, e)
+                        finally:
+                            d.reconnect_started = False
+
+                    threading.Thread(target=_re, daemon=True, name="reconnect-%s" % x.d.name).start()
+                elif not getattr(x.d, "reconnect_started", False) and not getattr(x.d, "needs_reconnect", False):
+                    x.p.save(); brains().remove(x); state["busy_addrs"].discard(getattr(x, "key", None))
+                    state["status"] = "Lost connection to %s." % x.d.name
         interactions.update(brains())
         # ---- Force Band
         bd = bs_["band"]

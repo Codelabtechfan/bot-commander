@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import traceback
 
 from compat import is_android
@@ -43,6 +44,36 @@ _handler = None  # android.os.Handler on the BLE HandlerThread
 _handler_thread = None
 _java_crash_handler = None
 _patched_bleak = False
+_handler_pending = 0
+_handler_beat = 0.0
+_handler_beat_runnable = None
+_ble_writes = 0
+_ble_notifies = 0
+_ble_sum_t = 0.0
+
+
+def ble_handler_stats():
+    """Queue depth and heartbeat age for the BLE HandlerThread (Debug log / keep-alive)."""
+    age = (time.time() - _handler_beat) if _handler_beat else -1.0
+    return {"pending": _handler_pending, "age": age, "alive": _handler is not None}
+
+
+def _log_traffic(kind, detail):
+    """Rate-limit routine write/notify logs so log I/O cannot stall play."""
+    global _ble_writes, _ble_notifies, _ble_sum_t
+    if kind == "write":
+        _ble_writes += 1
+    else:
+        _ble_notifies += 1
+    now = time.time()
+    if _ble_sum_t == 0.0:
+        _ble_sum_t = now
+    if now - _ble_sum_t >= 2.0:
+        _log("[ble] traffic: %d writes, %d notifies in %.1fs (%s)" % (
+            _ble_writes, _ble_notifies, now - _ble_sum_t, detail))
+        _ble_writes = 0
+        _ble_notifies = 0
+        _ble_sum_t = now
 
 
 class _JavaThreadWrap:
@@ -242,6 +273,21 @@ def _start_ble_handler_thread():
     _live.append(ht)
     _log("BLE HandlerThread started")
 
+    global _handler_beat, _handler_beat_runnable
+
+    def _beat():
+        global _handler_beat
+        _handler_beat = time.time()
+        if _handler is not None:
+            try:
+                _handler.postDelayed(_handler_beat_runnable, 2000)
+            except Exception:
+                pass
+
+    _handler_beat_runnable = _runnable_cls()(_beat)
+    _live.append(_handler_beat_runnable)
+    handler.post(_handler_beat_runnable)
+
 
 def run_on_ble_handler(fn, timeout=30):
     """Run fn on the BLE HandlerThread (app ClassLoader + Looper)."""
@@ -258,6 +304,7 @@ def run_on_ble_handler(fn, timeout=30):
     ev = threading.Event()
 
     def body():
+        global _handler_pending
         _tls.on_ble_handler = True
         _tls.on_app_java_thread = True
         _set_thread_loader()
@@ -269,16 +316,29 @@ def run_on_ble_handler(fn, timeout=30):
             box["e"] = e
             box["tb"] = traceback.format_exc()
         finally:
+            _handler_pending = max(0, _handler_pending - 1)
             ev.set()
 
+    global _handler_pending
     runnable = _runnable_cls()(body)
     _live.append(runnable)
     if len(_live) > 64:
         del _live[:-32]
+    _handler_pending += 1
+    if _handler_pending > 8:
+        _log("[ble] HandlerThread queue depth=%d" % _handler_pending)
+    t0 = time.time()
     if not _handler.post(runnable):
+        _handler_pending = max(0, _handler_pending - 1)
         raise RuntimeError("BLE HandlerThread rejected a job")
     if not ev.wait(timeout):
+        _log("[ble] STALL: HandlerThread job timed out after %ss (pending=%s, beat_age=%.2fs)" % (
+            timeout, _handler_pending,
+            (time.time() - _handler_beat) if _handler_beat else -1))
         raise TimeoutError("BLE handler job timed out after %ss" % timeout)
+    dt = time.time() - t0
+    if dt > 1.0:
+        _log("[ble] HandlerThread job slow %.2fs (pending=%s)" % (dt, _handler_pending))
     if not box.get("ok"):
         raise box.get("e") or RuntimeError("BLE handler job failed")
     return box.get("v")
@@ -555,11 +615,6 @@ def _patch_bleak_jni():
 
     async def _start_notify(self, characteristic, callback, **kwargs):
         def _logged(data, orig=callback, uuid=getattr(characteristic, "uuid", "?"), handle=getattr(characteristic, "handle", "?")):
-            try:
-                n = len(data) if data is not None else 0
-            except Exception:
-                n = "?"
-            _log("[ble] notify cb %s handle=%s len=%s" % (uuid, handle, n))
             return orig(data)
         self._subscriptions[characteristic.handle] = _logged
         gatt = _gatt(self)
@@ -643,7 +698,7 @@ def _patch_bleak_jni():
             _log("[ble] notify handle=%s len=%d but no subscription (have %s)"
                  % (handle, len(data), list(subs.keys())))
             return
-        _log("[ble] notify handle=%s len=%d" % (handle, len(data)))
+        _log_traffic("notify", "handle=%s len=%d" % (handle, len(data)))
 
         def _run(cb=cb, data=data):
             try:
@@ -703,7 +758,7 @@ def _patch_bleak_jni():
         )
         uuid = getattr(characteristic, "uuid", "?")
         handle = getattr(characteristic, "handle", "?")
-        _log("[ble] gatt write %s handle=%s len=%d response=%s" % (uuid, handle, len(payload), response))
+        _log_traffic("write", "gatt %s handle=%s len=%d response=%s" % (uuid, handle, len(payload), response))
 
         def do_write():
             obj = characteristic.obj
@@ -739,7 +794,7 @@ def _patch_bleak_jni():
             ok = run_on_ble_handler(do_write)
             if not ok:
                 raise BleakError("writeCharacteristic failed for %s" % uuid)
-        _log("[ble] gatt write ok %s len=%d response=%s" % (uuid, len(payload), response))
+        # Success is included in the rate-limited traffic summary.
 
     client.BleakClientP4Android.write_gatt_char = _write_gatt_char
     _log("patched p4android write_gatt_char and notify dispatch")
