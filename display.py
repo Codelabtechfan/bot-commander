@@ -272,9 +272,24 @@ def set_immersive(enabled):
         return False
 
 
+# Many Android / Chromebook clipboards and chat paste boxes reject a huge clip.
+_CLIP_LIMIT = 24000
+
+
 def copy_text(text):
-    """Copy text to the clipboard. Returns (ok, how_or_error)."""
+    """Copy text to the clipboard. Returns (ok, how_or_error).
+
+    If the log is too large, only the tail is placed on the clipboard and
+    'clipped' is included in the how-string so the caller can save a file.
+    """
     text = text if isinstance(text, str) else str(text)
+    clipped = len(text) > _CLIP_LIMIT
+    clip = text
+    if clipped:
+        clip = (
+            "[Log truncated for the clipboard — use Save log or Share for the full file]\n\n"
+            + text[-_CLIP_LIMIT:]
+        )
     if is_android():
         try:
             from jnius import autoclass
@@ -283,8 +298,8 @@ def copy_text(text):
             ClipData = autoclass("android.content.ClipData")
             activity = PythonActivity.mActivity
             cm = activity.getSystemService(Context.CLIPBOARD_SERVICE)
-            cm.setPrimaryClip(ClipData.newPlainText("Bot Commander", text))
-            return True, "clipboard"
+            cm.setPrimaryClip(ClipData.newPlainText("Bot Commander", clip))
+            return True, "clipboard-clipped" if clipped else "clipboard"
         except Exception as e:
             return False, str(e)
     try:
@@ -322,9 +337,14 @@ def copy_text(text):
 
 
 def share_text(text, title="Bot Commander log"):
-    """Open the Android share sheet. On desktop, falls back to copy_text."""
+    """Open the Android share sheet with a saved file when possible."""
     text = text if isinstance(text, str) else str(text)
     if is_android():
+        ok, where, uri = save_text_to_downloads(text)
+        if ok and uri is not None:
+            err = _share_uri(uri, title)
+            if err is None:
+                return True, "share-file:" + where
         try:
             from jnius import autoclass
             Intent = autoclass("android.content.Intent")
@@ -332,13 +352,150 @@ def share_text(text, title="Bot Commander log"):
             intent = Intent(Intent.ACTION_SEND)
             intent.setType("text/plain")
             intent.putExtra(Intent.EXTRA_SUBJECT, title)
-            intent.putExtra(Intent.EXTRA_TEXT, text)
+            # Keep EXTRA_TEXT modest so the share target can accept it.
+            body = text if len(text) <= _CLIP_LIMIT else (
+                "Full log saved to %s\n\n" % (where if ok else "the app folder")
+                + text[-_CLIP_LIMIT:]
+            )
+            intent.putExtra(Intent.EXTRA_TEXT, body)
             chooser = Intent.createChooser(intent, title)
             PythonActivity.mActivity.startActivity(chooser)
             return True, "share"
         except Exception as e:
             return False, str(e)
     return copy_text(text)
+
+
+def _share_uri(uri, title):
+    try:
+        from jnius import autoclass, cast
+        Intent = autoclass("android.content.Intent")
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Uri = autoclass("android.net.Uri")
+        intent = Intent(Intent.ACTION_SEND)
+        intent.setType("text/plain")
+        intent.putExtra(Intent.EXTRA_SUBJECT, title)
+        intent.putExtra(Intent.EXTRA_STREAM, cast("android.os.Parcelable", uri))
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        chooser = Intent.createChooser(intent, title)
+        PythonActivity.mActivity.startActivity(chooser)
+        return None
+    except Exception as e:
+        _log_exc("share uri")
+        return str(e)
+
+
+def save_text_to_downloads(text, filename="BotCommander-log.txt"):
+    """Write the full log to Downloads (MediaStore) and the app files dir.
+
+    Returns (ok, path_or_error, uri_or_None). The URI can be handed to Share.
+    """
+    text = text if isinstance(text, str) else str(text)
+    written = []
+    uri = None
+
+    # Always write a copy next to the in-app log so it survives even if
+    # Downloads is blocked.
+    try:
+        from droid_commander import data_dir
+        local = __import__("os").path.join(data_dir(), filename)
+        with open(local, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            __import__("os").fsync(f.fileno())
+        written.append(local)
+    except Exception as e:
+        _log_exc("save local log")
+
+    if not is_android():
+        # Desktop: also try the user's Downloads folder.
+        try:
+            import os
+            home = os.path.expanduser("~")
+            candidates = [
+                os.path.join(home, "Downloads", filename),
+                os.path.join(home, "Download", filename),
+            ]
+            xdg = os.environ.get("XDG_DOWNLOAD_DIR")
+            if xdg:
+                candidates.insert(0, os.path.join(xdg, filename))
+            for dest in candidates:
+                folder = os.path.dirname(dest)
+                if os.path.isdir(folder):
+                    with open(dest, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    written.append(dest)
+                    break
+        except Exception:
+            _log_exc("save desktop downloads")
+        if written:
+            return True, written[-1], None
+        return False, "could not write a log file", None
+
+    try:
+        from jnius import autoclass
+        import os
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = PythonActivity.mActivity
+        Environment = autoclass("android.os.Environment")
+        try:
+            ext = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            if ext is not None:
+                os.makedirs(ext.getAbsolutePath(), exist_ok=True)
+                dest = os.path.join(ext.getAbsolutePath(), filename)
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write(text)
+                written.append(dest)
+        except Exception:
+            _log_exc("save app external files")
+
+        Build = autoclass("android.os.Build")
+        if getattr(Build.VERSION, "SDK_INT", 0) >= 29:
+            ContentValues = autoclass("android.content.ContentValues")
+            MediaStore = autoclass("android.provider.MediaStore")
+            Downloads = autoclass("android.provider.MediaStore$Downloads")
+            MediaColumns = autoclass("android.provider.MediaStore$MediaColumns")
+            values = ContentValues()
+            values.put(MediaColumns.DISPLAY_NAME, filename)
+            values.put(MediaColumns.MIME_TYPE, "text/plain")
+            try:
+                values.put(MediaColumns.RELATIVE_PATH, "Download/BotCommander/")
+            except Exception:
+                pass
+            resolver = activity.getContentResolver()
+            uri = resolver.insert(Downloads.EXTERNAL_CONTENT_URI, values)
+            if uri is not None:
+                stream = resolver.openOutputStream(uri)
+                if stream is not None:
+                    try:
+                        String = autoclass("java.lang.String")
+                        stream.write(String(text).getBytes("UTF-8"))
+                        stream.flush()
+                    finally:
+                        stream.close()
+                    written.append("Downloads/BotCommander/" + filename)
+        elif not any("Download" in (w or "") for w in written):
+            # Pre-29 public Downloads, if present.
+            try:
+                pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if pub is not None:
+                    os.makedirs(pub.getAbsolutePath(), exist_ok=True)
+                    dest = os.path.join(pub.getAbsolutePath(), filename)
+                    with open(dest, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    written.append(dest)
+            except Exception:
+                _log_exc("save public downloads")
+    except Exception as e:
+        _log_exc("save android downloads")
+        if not written:
+            return False, str(e), None
+
+    if written:
+        # Prefer the user-visible Downloads path in the status message.
+        visible = [w for w in written if "Download" in w] or written
+        return True, visible[-1], uri
+    return False, "could not write a log file", None
 
 
 def _log_exc(msg):

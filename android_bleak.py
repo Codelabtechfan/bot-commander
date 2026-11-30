@@ -488,58 +488,14 @@ def _patch_bleak_jni():
 
     client._PythonBluetoothGattCallback.__init__ = hopped_cb_init
 
-    orig_sn = client.BleakClientP4Android.start_notify
-
-    async def hopped_start_notify2(self, characteristic, callback, **kwargs):
-        # Run the original, but setCharacteristicNotification is inside it.
-        # Temporarily wrap __gatt method.
-        gatt = self.__gatt
-
-        class _Hop:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def setCharacteristicNotification(self, *a, **k):
-                return run_on_ble_handler(lambda: self._inner.setCharacteristicNotification(*a, **k))
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
-        if gatt is not None and not isinstance(gatt, _Hop):
-            self.__gatt = _Hop(gatt)
-        try:
-            return await orig_sn(self, characteristic, callback, **kwargs)
-        finally:
-            if gatt is not None:
-                self.__gatt = gatt
-
-    client.BleakClientP4Android.start_notify = hopped_start_notify2
-
-    orig_stop = client.BleakClientP4Android.stop_notify
-
-    async def hopped_stop_notify(self, characteristic):
-        gatt = self.__gatt
-
-        class _Hop:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def setCharacteristicNotification(self, *a, **k):
-                return run_on_ble_handler(lambda: self._inner.setCharacteristicNotification(*a, **k))
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
-        if gatt is not None and not isinstance(gatt, _Hop):
-            self.__gatt = _Hop(gatt)
-        try:
-            return await orig_stop(self, characteristic)
-        finally:
-            if gatt is not None:
-                self.__gatt = gatt
-
-    client.BleakClientP4Android.stop_notify = hopped_stop_notify
-
+    # Do not wrap start_notify/stop_notify by touching self.__gatt: that
+    # attribute is name-mangled to _BleakClientP4Android__gatt. A wrapper
+    # defined outside the class looks up the literal '__gatt' and raises
+    # AttributeError after a successful connect (v1.6.6 on Chromebook:
+    # 10 characteristics discovered, then set_callback failed). Use the
+    # public start_notify/stop_notify (descriptor writes still go through
+    # the hopped perform_and_wait; setCharacteristicNotification is a
+    # system BluetoothGatt call and does not need the app ClassLoader).
     _patched_bleak = True
     _log("bleak p4android JNI calls routed through BLE HandlerThread")
 

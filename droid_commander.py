@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -262,6 +262,26 @@ def install_crash_handlers():
     _crash_handlers_installed = True
 
 
+def format_ble_error(exc):
+    """Short, log-friendly 'Type: message' plus GATT status details when present."""
+    typ = type(exc).__name__
+    msg = (str(exc) or typ).strip()
+    parts = ["%s: %s" % (typ, msg)]
+    args = getattr(exc, "args", ())
+    extras = []
+    for a in args:
+        s = str(a).strip()
+        if s and s not in msg and s not in extras:
+            extras.append(s)
+    # Common Android GATT numeric codes, if they appear as ints.
+    for a in args:
+        if isinstance(a, int) and a not in (0, 1, 2):
+            extras.append("gatt_status=%d" % a)
+    if extras:
+        parts.append("(" + "; ".join(extras) + ")")
+    return " ".join(parts)
+
+
 # ---------------------------------------------------------------- personality
 class Personality:
     """Mood / energy / XP memory that persists between sessions (one file per droid)."""
@@ -493,8 +513,9 @@ class FreshBleakAdapter:
             missing = [u for u in need if u not in uuids]
             if missing and len(uuids) < 4:
                 raise RuntimeError("BLE services not fully discovered (stale Windows cache); missing %s" % missing)
-        except BaseException:
-            breadcrumb("connect: BleakClient.connect failed %s" % address)
+        except BaseException as e:
+            breadcrumb("connect: BleakClient.connect failed %s: %s" % (address, format_ble_error(e)))
+            log("[ble] connect failed %s: %s" % (address, format_ble_error(e)))
             self.close(True)
             raise
 
@@ -565,7 +586,10 @@ class RealDroid:
             if self.connected:
                 log("[%s] connected on attempt %d" % (self.name, i))
                 return True
-            log("[%s] attempt %d failed: %s" % (self.name, i, self.error or "timed out after %ds" % timeout))
+            why = self.error or ("TimeoutError: timed out after %ds" % timeout)
+            log("[%s] attempt %d/%d FAILED: %s" % (self.name, i, attempts, why))
+            if status:
+                status("%s attempt %d/%d failed: %s" % (self.name, i, attempts, why[:160]))
             self._cleanup()
         return False
 
@@ -734,9 +758,10 @@ class RealDroid:
                         self._read_sensors()
                 self._safe(lambda: api.stop_roll())
         except Exception as e:
-            self.error = str(e) or type(e).__name__
+            self.error = format_ble_error(e)
             breadcrumb("connect: droid thread error %s: %s" % (self.name, self.error))
-            log("droid thread error: " + traceback.format_exc())
+            log("droid thread error %s: %s" % (self.name, self.error))
+            log("droid thread traceback: " + traceback.format_exc())
         finally:
             self.connected = False
             self._ready.set()
@@ -1876,11 +1901,31 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             except Exception:
                 state["status"] = "Open the folder yourself: %s" % folder
         def copy_log():
-            ok, how = dispmod.copy_text(log_file_text())
-            state["status"] = "Log copied to the clipboard." if ok else "Could not copy the log: %s" % how
+            body = log_file_text()
+            # Always try to save the full file first so a failed/short paste still has a copy.
+            saved, where, _uri = dispmod.save_text_to_downloads(body)
+            ok, how = dispmod.copy_text(body)
+            if ok and how == "clipboard-clipped":
+                state["status"] = (
+                    "Clipboard only holds the end of the log. Full file saved to %s — use Save log or Share."
+                    % (where if saved else "the app folder")
+                )
+            elif ok and saved:
+                state["status"] = "Log copied. Full file also saved to %s." % where
+            elif ok:
+                state["status"] = "Log copied to the clipboard."
+            else:
+                state["status"] = "Could not copy the log: %s" % how
+        def save_log():
+            ok, where, _uri = dispmod.save_text_to_downloads(log_file_text())
+            state["status"] = ("Full log saved to %s" % where) if ok else ("Could not save the log: %s" % where)
+            if ok:
+                log("saved diagnostic log to %s" % where)
         def share_log():
             ok, how = dispmod.share_text(log_file_text(), "Bot Commander log")
-            if ok and how == "share":
+            if ok and str(how).startswith("share-file:"):
+                state["status"] = "Share sheet opened for %s" % how.split(":", 1)[1]
+            elif ok and how == "share":
                 state["status"] = "Share sheet opened."
             elif ok:
                 state["status"] = "Share isn't available here; the log was copied to the clipboard."
@@ -1899,12 +1944,13 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                     log("band probe error: %r" % e); state["status"] = "Probe failed: %s" % e
                 state["probing"] = False
             threading.Thread(target=w, daemon=True).start()
-        button((520, 104, 100, 30), "Probing..." if state.get("probing") else "Probe band", probe, col=(150, 120, 255), enabled=not state.get("probing"), f=FS)
-        button((624, 104, 72, 30), "Copy", copy_log, col=(0, 200, 140), f=FS)
+        button((520, 104, 92, 30), "Probing..." if state.get("probing") else "Probe band", probe, col=(150, 120, 255), enabled=not state.get("probing"), f=FS)
+        button((616, 104, 72, 30), "Save log", save_log, col=(0, 180, 160), f=FS)
+        button((692, 104, 56, 30), "Copy", copy_log, col=(0, 200, 140), f=FS)
         if is_android():
-            button((700, 104, 72, 30), "Share", share_log, col=(0, 180, 220), f=FS)
+            button((752, 104, 64, 30), "Share", share_log, col=(0, 180, 220), f=FS)
         else:
-            button((700, 104, 130, 30), "Open folder", open_folder, col=(0, 200, 140), f=FS)
+            button((752, 104, 90, 30), "Folder", open_folder, col=(0, 200, 140), f=FS)
         if frame % 20 == 0 or "loglines" not in state:
             try:
                 with open(lp, encoding="utf-8", errors="replace") as f:
