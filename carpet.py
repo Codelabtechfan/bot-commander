@@ -16,6 +16,9 @@ This module:
   that only vibrate. If IMU pitch/roll passes the tip threshold while the
   shell (locator) is still nearly stopped, cut speed, re-stabilise, sit
   still, then retry with a gentler ramp.
+* Reverse uses a lower speed cap and gentler accel than forward. A change
+  of direction decelerates to a stop, pauses briefly, then launches the
+  other way so the cart cannot flip (the "roly poly") mid-reverse.
 """
 import math
 import time
@@ -49,6 +52,10 @@ SETTINGS = {
         "retry": False,
         "max_turn_at_cap": 180,
         "max_turn_at_rest": 720,
+        "reverse_cap": 0.70,
+        "reverse_launch_accel": 200,
+        "reverse_cruise_accel": 260,
+        "dir_change_pause_s": 0.16,
     },
     # Footage-driven: slow launch, stall skip, pitch+locator cut, gentler retry.
     "carpet": {
@@ -68,6 +75,10 @@ SETTINGS = {
         "min_launch_accel": 22,
         "max_turn_at_cap": 70,
         "max_turn_at_rest": 540,
+        "reverse_cap": 0.40,
+        "reverse_launch_accel": 36,
+        "reverse_cruise_accel": 90,
+        "dir_change_pause_s": 0.22,
     },
     # Deeper pile: start similarly, climb even slower, tip a bit earlier.
     "rug": {
@@ -87,6 +98,10 @@ SETTINGS = {
         "min_launch_accel": 16,
         "max_turn_at_cap": 55,
         "max_turn_at_rest": 540,
+        "reverse_cap": 0.32,
+        "reverse_launch_accel": 24,
+        "reverse_cruise_accel": 70,
+        "dir_change_pause_s": 0.25,
     },
     "outdoor": {
         "cap": 0.80,
@@ -105,6 +120,10 @@ SETTINGS = {
         "min_launch_accel": 40,
         "max_turn_at_cap": 120,
         "max_turn_at_rest": 600,
+        "reverse_cap": 0.60,
+        "reverse_launch_accel": 140,
+        "reverse_cruise_accel": 200,
+        "dir_change_pause_s": 0.18,
     },
 }
 
@@ -123,6 +142,9 @@ def normalize_preset(value, carpet_on=None):
             "floor": "hard",
             "off": "hard",
             "none": "hard",
+            "living": "hard",
+            "living_room": "hard",
+            "livingroom": "hard",
             "carpet": "carpet",
             "rug": "rug",
             "mat": "rug",
@@ -271,9 +293,9 @@ class SurfaceAssist:
         # No locator: do not trust encoder speed as "the shell is rolling".
         return None
 
-    def _prepare_launch(self, cfg, gentler=False):
+    def _prepare_launch(self, cfg, gentler=False, reverse=False):
         start = cfg["launch_start"]
-        accel = cfg["launch_accel"]
+        accel = cfg.get("reverse_launch_accel", cfg["launch_accel"]) if reverse else cfg["launch_accel"]
         if gentler or self.retries:
             scale_s = cfg.get("retry_start_scale", 0.75)
             scale_a = cfg.get("retry_accel_scale", 0.6)
@@ -336,8 +358,10 @@ class SurfaceAssist:
             target = 0.0
         if target > cap_units:
             target = cap_units
-        elif target < -cap_units:
-            target = -cap_units
+        else:
+            rev_cap = max(1.0, float(cfg.get("reverse_cap", cfg["cap"])) * 255.0)
+            if target < -rev_cap:
+                target = -rev_cap
         # A command inside the stall band cannot overcome carpet static friction;
         # sending it just makes the motors buzz. Treat it as "stop".
         if cfg["stall_min"] and 0 < abs(target) < cfg["stall_min"]:
@@ -382,10 +406,42 @@ class SurfaceAssist:
                 self.reason = ""
                 return heading, 0, ""
             if cfg.get("retry"):
-                self._prepare_launch(cfg, gentler=True)
+                self._prepare_launch(cfg, gentler=True, reverse=(target < 0))
             else:
                 self.retries = 0
-                self._prepare_launch(cfg, gentler=False)
+                self._prepare_launch(cfg, gentler=False, reverse=(target < 0))
+
+        want_sign = 0 if abs(target) < 1 else (1 if target > 0 else -1)
+        have_sign = 0 if abs(self.out_speed) < 1 else (1 if self.out_speed > 0 else -1)
+        pause = float(cfg.get("dir_change_pause_s", 0.15) or 0.0)
+
+        if self.phase == "dir_pause":
+            if now < self.hold_until:
+                self.out_speed = 0.0
+                return heading, 0, "dir change"
+            if abs(target) < 1:
+                self.phase = "idle"
+                self.retries = 0
+                self.launch_start = self.launch_accel = None
+                self.reason = ""
+                return heading, 0, ""
+            self._prepare_launch(cfg, gentler=True, reverse=(target < 0))
+            # Fall through to launch / slew toward the new target.
+
+        elif have_sign and want_sign and have_sign != want_sign:
+            # Opposite direction: come to a stop, pause, then launch the other way.
+            # Never slam from +speed to -speed in one frame (cart flip / roly poly).
+            step = cfg["decel"] * dt
+            if abs(self.out_speed) > max(cfg["stall_min"], 8) and step > 0 and abs(self.out_speed) > step:
+                self.out_speed -= step if self.out_speed > 0 else -step
+                self.out_speed = self._skip_stall(self.out_speed, cfg, 0.0)
+                self.reason = "slow to reverse"
+                return heading, int(round(self.out_speed)), self.reason
+            self.out_speed = 0.0
+            self.phase = "dir_pause"
+            self.hold_until = now + pause
+            self.reason = "dir change"
+            return heading, 0, self.reason
 
         if abs(target) < 1:
             # Smooth stop; drop through the stall band straight to 0.
@@ -412,15 +468,17 @@ class SurfaceAssist:
             self.phase = "rolling"
             self.reason = "rolling"
             self.retries = 0
-            accel = cfg["cruise_accel"]
+            accel = cfg.get("reverse_cruise_accel", cfg["cruise_accel"]) if target < 0 else cfg["cruise_accel"]
         else:
             # Still stuck or just starting: launch-from-standstill profile.
+            reverse = target < 0
             if self.phase not in ("launch", "rolling"):
-                self._prepare_launch(cfg, gentler=False)
+                self._prepare_launch(cfg, gentler=False, reverse=reverse)
             elif self.phase == "rolling" and shell_still:
                 # Lost traction mid-run (hit a thicker patch). Re-launch gently.
-                self._prepare_launch(cfg, gentler=bool(cfg.get("retry")))
-            accel = self.launch_accel if self.launch_accel is not None else cfg["launch_accel"]
+                self._prepare_launch(cfg, gentler=bool(cfg.get("retry")), reverse=reverse)
+            accel = self.launch_accel if self.launch_accel is not None else (
+                cfg.get("reverse_launch_accel", cfg["launch_accel"]) if reverse else cfg["launch_accel"])
             # First command of a launch: start at the breakaway speed, not 0
             # and not the full target.
             if abs(self.out_speed) < 1:

@@ -66,6 +66,15 @@ def is_star_wars(model):
     return model in STAR_WARS
 
 
+def uses_true_reverse(model):
+    """BOLT / BOLT+ (and other non-Star-Wars balls): reverse in place.
+
+    DriveFlags.BACKWARD with the same heading, not heading+180. Star Wars
+    droids keep the older turn-around-and-roll behaviour.
+    """
+    return model in ("BOLT", "BOLTPlus", "Mini", "Sprk2", "Sphero")
+
+
 def is_sphero(model):
     return model in SPHERO_MODELS or (model not in STAR_WARS and model in ALL_MODELS)
 

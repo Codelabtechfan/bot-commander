@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -1138,20 +1138,31 @@ class RealDroid:
             time.sleep(1.0)
 
     def _send_drive(self, h, s):
-        """Send one roll packet. Prefer drive_control.roll_start so V1 toys
-        do not go through set_heading (CALIBRATE / speed 0) then set_speed,
-        which can make the shell buzz. Matches official V2 roll_start when
-        falling back to drive_with_heading (BACKWARD flag and heading+180
-        used together, once — not a second time on top of a flipped heading).
+        """Send one roll packet.
+
+        BOLT / BOLT+ (and other non-Star-Wars balls) use DriveFlags.BACKWARD
+        at the same heading so reverse does not yaw the cart 180° inside the
+        shell (the "roly poly"). Official spherov2 roll_start adds heading+180
+        on negative speed, which is exactly that spin — so those models must
+        not go through roll_start.
+
+        Star Wars droids keep the previous path: drive_control.roll_start when
+        present, otherwise BACKWARD + heading+180 together once (not a second
+        flip on top of an already-reversed heading).
         """
         t = self.toy
         h = int(h) % 360
         s = int(s)
+        if bots.uses_true_reverse(getattr(self, "model", None)) and hasattr(t, "drive_with_heading"):
+            from spherov2.commands.drive import DriveFlags
+            flag = DriveFlags.BACKWARD if s < 0 else DriveFlags.FORWARD
+            t.drive_with_heading(min(255, abs(s)), h, flag)
+            return
         dc = getattr(t, "drive_control", None)
         if dc is not None and hasattr(dc, "roll_start"):
             dc.roll_start(h, s)
             return
-        if hasattr(t, "drive_with_heading"):  # BB-9E / R2-D2 / R2-Q5 / V2 balls
+        if hasattr(t, "drive_with_heading"):  # BB-9E / R2-D2 / R2-Q5
             from spherov2.commands.drive import DriveFlags
             flag = DriveFlags.BACKWARD if s < 0 else DriveFlags.FORWARD
             hh = (h + 180) % 360 if s < 0 else h
@@ -2523,7 +2534,10 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         b = active()
         drive = {id(x): [state["heading"].get(id(x), 0), 0, False] for x in brains()}
         if b and not state.get("rebind") and state.get("page") != "keys":
-            base, h, sp, had = modes.drive_from_keyboard(pygame.key.get_pressed(), pygame, state["heading"].get(id(b), 0), state["max"], dt, kb=kb)
+            base, h, sp, had = modes.drive_from_keyboard(
+                pygame.key.get_pressed(), pygame, state["heading"].get(id(b), 0),
+                state["max"], dt, kb=kb,
+                in_place_reverse=bots.uses_true_reverse(b.d.model))
             state["heading"][id(b)] = base
             drive[id(b)] = [h, sp, had]
         for iid, j in list(joys.items()):
@@ -2531,16 +2545,27 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
             if not pb:
                 continue
             try:
-                r = modes.drive_from_pad(j, state["heading"].get(id(pb), 0), state["max"])
+                signs = state.setdefault("rev_sign", {})
+                r = modes.drive_from_pad(
+                    j, state["heading"].get(id(pb), 0), state["max"],
+                    in_place_reverse=bots.uses_true_reverse(pb.d.model),
+                    prev_sign=signs.get(id(pb), 0), dt=dt)
                 if r:
-                    drive[id(pb)] = list(r)
+                    base, h, sp, had, sign = r
+                    state["heading"][id(pb)] = base
+                    signs[id(pb)] = sign
+                    drive[id(pb)] = [h, sp, had]
                 if j.get_numaxes() > 2 and abs(j.get_axis(2)) > 0.5 and frame % 6 == 0:
                     pb.turn_dome(15 if j.get_axis(2) > 0 else -15)
             except Exception:
                 pass
         db = bs_.get("drive_brain") or b
         if db and now < bs_["drive_until"] and not drive[id(db)][2]:
-            drive[id(db)] = [(state["heading"].get(id(db), 0) + bs_["drive_off"]) % 360, state["max"], False]
+            base_h = state["heading"].get(id(db), 0)
+            if bots.uses_true_reverse(db.d.model):
+                drive[id(db)] = [base_h, bs_.get("drive_sign", 1) * state["max"], False]
+            else:
+                drive[id(db)] = [(base_h + bs_["drive_off"]) % 360, state["max"], False]
         # on-screen drive pad / hold buttons / dome slider (mouse)
         mdown = pygame.mouse.get_pressed()[0]
         mp = mpos()
@@ -2565,8 +2590,15 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
                 vx, vy, mag = vx / mag, vy / mag, 1
             state["pad_vec"] = (vx, vy)
             if mag > 0.12 and state.get("aim") is not b:
-                drive[id(b)] = [(state["heading"].get(id(b), 0) + math.degrees(math.atan2(vx, -vy))) % 360,
-                                mag * state["max"] * (1.5 if state["hold_boost"] else 1), True]
+                signs = state.setdefault("rev_sign", {})
+                boost = 1.5 if state["hold_boost"] else 1
+                _base, h, sp, had, sign = modes.drive_from_stick(
+                    vx, vy, state["heading"].get(id(b), 0), state["max"],
+                    in_place_reverse=bots.uses_true_reverse(b.d.model),
+                    prev_sign=signs.get(id(b), 0), dt=dt, boost=boost)
+                state["heading"][id(b)] = _base
+                signs[id(b)] = sign
+                drive[id(b)] = [h, sp, had]
         else:
             state["pad_drag"] = False; state["pad_vec"] = (0, 0)
         hit = state.get("mx_hit")
@@ -2655,9 +2687,16 @@ demo=False, selftest_frames=0, demo_count=1, layout_size=None):
         if bs_["tab"] == "Control" and bb and gests:
             g = gests[-1]
             if g in ("push", "pull", "left", "right"):
-                bs_["drive_off"] = {"push": 0, "pull": 180, "left": -90, "right": 90}[g]
-                if g in ("left", "right"):
-                    state["heading"][id(bb)] = (state["heading"].get(id(bb), 0) + bs_["drive_off"]) % 360; bs_["drive_off"] = 0
+                if bots.uses_true_reverse(bb.d.model) and g in ("push", "pull"):
+                    # Pull is true reverse (same heading, negative speed), not a 180° spin.
+                    bs_["drive_off"] = 0
+                    bs_["drive_sign"] = -1 if g == "pull" else 1
+                else:
+                    bs_["drive_off"] = {"push": 0, "pull": 180, "left": -90, "right": 90}[g]
+                    bs_["drive_sign"] = 1
+                    if g in ("left", "right"):
+                        state["heading"][id(bb)] = (state["heading"].get(id(bb), 0) + bs_["drive_off"]) % 360
+                        bs_["drive_off"] = 0
                 bs_["drive_until"] = now + 1.5
                 bs_["drive_brain"] = bb
                 if bb.auto: bb.set_mode("Drive")
@@ -3369,9 +3408,62 @@ def selftest():
             def drive_with_heading(self, *a):
                 raise AssertionError("roll_start should be used when drive_control exists")
             self.drive_with_heading = drive_with_heading
-    rt = _RollToy(); rds = RealDroid.__new__(RealDroid); rds.toy = rt; rds.api = None
+    rt = _RollToy(); rds = RealDroid.__new__(RealDroid); rds.toy = rt; rds.model = "R2D2"; rds.api = None
     rds._send_drive(10, 80); rds._send_drive(10, -80)
     check(rt.calls == [("roll_start", 10, 80), ("roll_start", 10, -80)], "drive uses official roll_start (one packet, signed speed)")
+    # BOLT / BOLT+: true reverse — BACKWARD flag, same heading, never roll_start
+    # (official roll_start adds heading+180, which yaws the cart inside the shell).
+    from spherov2.commands.drive import DriveFlags as _DF
+    class _BoltToy:
+        def __init__(self):
+            self.calls = []
+            class _DC:
+                def roll_start(self, h, s):
+                    raise AssertionError("BOLT must not use roll_start (it adds heading+180)")
+            self.drive_control = _DC()
+        def drive_with_heading(self, *a):
+            self.calls.append(a)
+    for mdl in ("BOLT", "BOLTPlus"):
+        bt = _BoltToy(); rdb = RealDroid.__new__(RealDroid); rdb.toy = bt; rdb.model = mdl; rdb.api = None
+        rdb._send_drive(90, 120); rdb._send_drive(90, -100)
+        check(bt.calls == [(120, 90, _DF.FORWARD), (100, 90, _DF.BACKWARD)] or
+              bt.calls == [(120, 90, 0), (100, 90, 1)],
+              "%s reverse uses BACKWARD flag without rotating heading" % mdl)
+    class _KB:
+        def __init__(self, keys): self.keys = set(keys)
+        def pressed(self, a, k, key_code):
+            return 1 if a in self.keys else 0
+    base, h, sp, had = modes.drive_from_keyboard(None, None, 10, 100, 0.1, kb=_KB(["down"]), in_place_reverse=True)
+    check(had and h == 10 and sp < 0, "BOLT S/Down is true reverse (same heading, negative speed)")
+    base, h, sp, had = modes.drive_from_keyboard(None, None, 10, 100, 0.1, kb=_KB(["down"]), in_place_reverse=False)
+    check(had and h == 190 and sp > 0, "Star Wars S/Down still turns 180 and drives forward")
+    base, h, sp, had, sign = modes.drive_from_stick(0, 0.8, 45, 200, in_place_reverse=True, prev_sign=0, dt=0.05)
+    check(h == 45 and sp < 0 and sign == -1, "BOLT stick-back is true reverse at the same heading")
+    base, h, sp, had, sign = modes.drive_from_stick(0, -0.8, 45, 200, in_place_reverse=False, prev_sign=0)
+    check(abs((h - 45) % 360) < 1 and sp > 0, "Star Wars stick-forward stays point-to-go (positive speed)")
+    th, sg = modes.throttle_with_hysteresis(-0.30, 1, deadzone=0.25, hold=0.38)
+    check(th == 0 and sg == 1, "hysteresis holds forward near the reverse boundary")
+    th, sg = modes.throttle_with_hysteresis(-0.50, 1, deadzone=0.25, hold=0.38)
+    check(th < 0 and sg == -1, "hysteresis switches once the stick is committed to reverse")
+    # Direction change: must decelerate through 0 and pause, not slam to negative.
+    sa = carpet.SurfaceAssist()
+    sa.out_speed = 80; sa.out_heading = 0; sa.phase = "rolling"
+    _h, spd, info = sa.step(0.05, 0, -80, preset="hard", now=1000.0)
+    check(spd >= 0 and ("slow" in info or "dir" in info or spd < 80),
+          "direction change does not slam from forward into reverse")
+    # Keep stepping until stopped / paused
+    for i in range(20):
+        _h, spd, info = sa.step(0.05, 0, -80, preset="hard", now=1000.05 + i * 0.05)
+        if spd == 0:
+            break
+    check(spd == 0 and sa.phase in ("dir_pause", "launch", "idle"),
+          "direction change comes to a stop before reversing")
+    check(carpet.normalize_preset("living room") == "hard", "living room floor aliases to hard floor")
+    cap = int(round(carpet.preset_settings("carpet")["reverse_cap"] * 255))
+    sa2 = carpet.SurfaceAssist(); sa2.out_speed = 0; sa2.phase = "idle"
+    # After a standstill reverse launch, commanded speed cannot exceed the reverse cap.
+    _h, spd, _i = sa2.step(0.05, 0, -255, preset="carpet", now=2000.0)
+    check(-cap <= spd <= 0 and spd != 0, "carpet reverse launch is capped and starts gently (not -255)")
     # Surface presets, launch ramp, tip cut, stall skip
     check(carpet.normalize_preset(None, True) == "carpet" and carpet.normalize_preset("Hard floor") == "hard", "surface preset aliases + old carpet flag")
     ps = path + "surf"; pq = Personality("surf", ps); check(pq.surface == "hard", "surface defaults to hard floor")

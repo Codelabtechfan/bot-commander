@@ -11,14 +11,74 @@ class DriveSettings:
     turn_rate = 140      # degrees per second when turning with keys
     boost = 1.5          # Shift multiplier
     deadzone = 0.25      # stick deadzone
+    reverse_hold = 0.38  # |axis| needed to flip forward/back (hysteresis)
 
 
-def drive_from_keyboard(k, K, base_heading, max_speed, dt, s=DriveSettings, kb=None):
+def throttle_with_hysteresis(axis, prev_sign=0, deadzone=0.25, hold=0.38):
+    """Map a -1..1 axis (positive = forward) to a throttle, with a reverse deadband.
+
+    Small jitter around 0 must not flip the sign. Once we are in a direction,
+    the stick has to pass `hold` (wider than `deadzone`) the other way before
+    we switch; otherwise we treat it as a stop and remember the last sign.
+    Returns (throttle in -1..1, new_sign) where new_sign is -1, 0, or 1.
+    """
+    try:
+        axis = float(axis)
+    except (TypeError, ValueError):
+        return 0.0, int(prev_sign or 0)
+    if abs(axis) <= deadzone:
+        return 0.0, int(prev_sign or 0)
+    sign = 1 if axis > 0 else -1
+    prev = int(prev_sign or 0)
+    if prev and sign != prev and abs(axis) < hold:
+        return 0.0, prev
+    throttle = max(-1.0, min(1.0, axis))
+    return throttle, sign
+
+
+def drive_from_stick(x, y, base_heading, max_speed, s=DriveSettings, in_place_reverse=False,
+                     prev_sign=0, dt=0.0, boost=1.0):
+    """Translate a stick (x right, y down, pygame/screen space) into a drive command.
+
+    Returns (new_base, heading, speed, had_input, sign). sign is the hysteresis
+    memory for the next frame. had_input is False when the stick is idle.
+
+    When in_place_reverse is True (BOLT / BOLT+), Y is a signed throttle at the
+    current heading and X turns that heading — going backwards does not spin
+    the aim 180°. Star Wars droids keep point-to-go (stick direction = heading,
+    always a positive speed).
+    """
+    try:
+        x, y = float(x), float(y)
+    except (TypeError, ValueError):
+        return float(base_heading) % 360, float(base_heading) % 360, 0, False, int(prev_sign or 0)
+    mag = math.hypot(x, y)
+    boost = 1.0 if boost is None else max(0.0, float(boost))
+    base = float(base_heading) % 360
+    if in_place_reverse:
+        # Car-style: X turns, Y (up = forward) is signed speed.
+        turning = abs(x) > s.deadzone
+        if turning and dt:
+            base = (base + x * s.turn_rate * dt) % 360
+        throttle, sign = throttle_with_hysteresis(-y, prev_sign, s.deadzone, s.reverse_hold)
+        if abs(throttle) <= 1e-6 and not turning:
+            return base, base, 0, False, sign
+        return base, base, throttle * max_speed * boost, True, sign
+    if mag <= s.deadzone:
+        return base, base, 0, False, int(prev_sign or 0)
+    heading = (base + math.degrees(math.atan2(x, -y))) % 360
+    speed = min(1.0, mag) * max_speed * boost
+    return base, heading, speed, True, 1
+
+
+def drive_from_keyboard(k, K, base_heading, max_speed, dt, s=DriveSettings, kb=None,
+                        in_place_reverse=False):
     """k = pygame key state, K = pygame module, kb = Keybinds. Returns (new_base_heading, heading, speed, had_input)."""
     if kb is None:
         import keybinds, tempfile
         kb = keybinds.Keybinds(os.path.join(tempfile.gettempdir(), "_dc_default_keys.json"))
-    p = lambda a: kb.pressed(a, k, K.key.key_code)
+    key_code = getattr(getattr(K, "key", None), "key_code", None)
+    p = lambda a: kb.pressed(a, k, key_code)
     fwd = p("up") - p("down")
     turn = p("right") - p("left")
     boost = p("boost")
@@ -27,21 +87,28 @@ def drive_from_keyboard(k, K, base_heading, max_speed, dt, s=DriveSettings, kb=N
     if fwd:
         sp = max_speed * (s.boost if boost else 1)
         if fwd < 0:
-            h = (h + 180) % 360
+            if in_place_reverse:
+                sp = -abs(sp)
+            else:
+                h = (h + 180) % 360
     if p("stop"):
         sp = 0
     return base, h, sp, bool(fwd or turn or p("stop"))
 
 
-def drive_from_pad(j, base_heading, max_speed, s=DriveSettings):
-    """Returns (heading, speed, had_input) or None if stick is centred."""
+def drive_from_pad(j, base_heading, max_speed, s=DriveSettings, in_place_reverse=False,
+                   prev_sign=0, dt=0.0):
+    """Returns (new_base, heading, speed, had_input, sign) or None if stick is centred."""
     x, y = j.get_axis(0), j.get_axis(1)
-    mag = math.hypot(x, y)
-    if mag <= s.deadzone:
-        return None
     rt = (j.get_axis(5) + 1) / 2 if j.get_numaxes() > 5 else 0
     lt = (j.get_axis(4) + 1) / 2 if j.get_numaxes() > 4 else 0
-    return ((base_heading + math.degrees(math.atan2(x, -y))) % 360, min(1, mag) * max_speed * (1 + 0.6 * rt - 0.5 * lt), True)
+    boost = 1 + 0.6 * rt - 0.5 * lt
+    base, heading, speed, had, sign = drive_from_stick(
+        x, y, base_heading, max_speed, s=s, in_place_reverse=in_place_reverse,
+        prev_sign=prev_sign, dt=dt, boost=boost)
+    if not had:
+        return None
+    return base, heading, speed, had, sign
 
 
 # ------------------------------------------------------------ Patrol
