@@ -488,14 +488,113 @@ def _patch_bleak_jni():
 
     client._PythonBluetoothGattCallback.__init__ = hopped_cb_init
 
-    # Do not wrap start_notify/stop_notify by touching self.__gatt: that
-    # attribute is name-mangled to _BleakClientP4Android__gatt. A wrapper
-    # defined outside the class looks up the literal '__gatt' and raises
-    # AttributeError after a successful connect (v1.6.6 on Chromebook:
-    # 10 characteristics discovered, then set_callback failed). Use the
-    # public start_notify/stop_notify (descriptor writes still go through
-    # the hopped perform_and_wait; setCharacteristicNotification is a
-    # system BluetoothGatt call and does not need the app ClassLoader).
+    # Do not read self.__gatt from a wrapper defined outside the class
+    # (v1.6.6): it is name-mangled to _BleakClientP4Android__gatt.
+    # Also replace start_notify/stop_notify: bleak 1.1.1's p4android
+    # backend still uses characteristic.notification_descriptor, which
+    # the generic BleakGATTCharacteristic no longer has (v1.6.7).
+    _CCCD = "00002902-0000-1000-8000-00805f9b34fb"
+    try:
+        from bleak.backends.p4android import defs
+        _CCCD = getattr(defs, "CLIENT_CHARACTERISTIC_CONFIGURATION_UUID", _CCCD) or _CCCD
+    except Exception:
+        from bleak.backends.p4android import defs  # still needed below
+
+    def _gatt(backend):
+        return getattr(backend, "_BleakClientP4Android__gatt", None)
+
+    def _cccd(characteristic):
+        desc = None
+        getter = getattr(characteristic, "get_descriptor", None)
+        if callable(getter):
+            for key in (_CCCD, "00002902-0000-1000-8000-00805f9b34fb", 0x2902):
+                try:
+                    desc = getter(key)
+                except Exception:
+                    desc = None
+                if desc is not None:
+                    return desc
+        for d in getattr(characteristic, "descriptors", None) or []:
+            u = str(getattr(d, "uuid", "")).lower().replace("-", "")
+            if u.endswith("2902") or "00002902" in str(getattr(d, "uuid", "")).lower():
+                return d
+        return None
+
+    def _notify_payload(characteristic, enable):
+        if not enable:
+            return defs.BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        props = [str(p).lower() for p in (getattr(characteristic, "properties", None) or [])]
+        if "indicate" in props and "notify" not in props:
+            return defs.BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+        return defs.BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+
+    from bleak.exc import BleakError
+    from bleak.backends.descriptor import BleakGATTDescriptor
+
+    orig_write_desc = client.BleakClientP4Android.write_gatt_descriptor
+
+    async def _write_desc(self, desc_specifier, data):
+        # 1.1.1 services.get_descriptor() only accepts an int handle. Resolve
+        # UUID / BleakGATTDescriptor first so notify can pass the CCCD object.
+        descriptor = desc_specifier
+        if not isinstance(descriptor, BleakGATTDescriptor):
+            descriptor = None
+            if isinstance(desc_specifier, int) and self.services is not None:
+                descriptor = self.services.get_descriptor(desc_specifier)
+            if descriptor is None and self.services is not None:
+                for ch in self.services.characteristics.values():
+                    got = ch.get_descriptor(desc_specifier)
+                    if got is not None:
+                        descriptor = got
+                        break
+        if descriptor is None:
+            raise BleakError("Descriptor %s was not found!" % desc_specifier)
+        return await orig_write_desc(self, descriptor, data)
+
+    client.BleakClientP4Android.write_gatt_descriptor = _write_desc
+
+    async def _start_notify(self, characteristic, callback, **kwargs):
+        self._subscriptions[characteristic.handle] = callback
+        gatt = _gatt(self)
+        if gatt is None:
+            raise BleakError("Not connected")
+        ok = run_on_ble_handler(
+            lambda: gatt.setCharacteristicNotification(characteristic.obj, True)
+        )
+        if not ok:
+            raise BleakError(
+                "Failed to enable notification for characteristic %s" % characteristic.uuid
+            )
+        desc = _cccd(characteristic)
+        if desc is None:
+            raise BleakError(
+                "CCCD (0x2902) not found for characteristic %s" % characteristic.uuid
+            )
+        _crumb("connect: start_notify %s" % getattr(characteristic, "uuid", "?"))
+        await self.write_gatt_descriptor(desc, _notify_payload(characteristic, True))
+
+    async def _stop_notify(self, characteristic):
+        desc = _cccd(characteristic)
+        if desc is None:
+            raise BleakError(
+                "CCCD (0x2902) not found for characteristic %s" % characteristic.uuid
+            )
+        await self.write_gatt_descriptor(desc, _notify_payload(characteristic, False))
+        gatt = _gatt(self)
+        if gatt is not None:
+            ok = run_on_ble_handler(
+                lambda: gatt.setCharacteristicNotification(characteristic.obj, False)
+            )
+            if not ok:
+                raise BleakError(
+                    "Failed to disable notification for characteristic %s" % characteristic.uuid
+                )
+        self._subscriptions.pop(characteristic.handle, None)
+
+    client.BleakClientP4Android.start_notify = _start_notify
+    client.BleakClientP4Android.stop_notify = _stop_notify
+    _log("patched p4android start_notify/stop_notify to use CCCD 0x2902")
+
     _patched_bleak = True
     _log("bleak p4android JNI calls routed through BLE HandlerThread")
 
