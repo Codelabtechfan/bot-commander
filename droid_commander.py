@@ -7,7 +7,7 @@ import carpet
 from compat import is_android
 
 APP = "Bot Commander"
-VERSION = "1.6.8"
+VERSION = "1.6.9"
 APP_FOLDER = "BotCommander"
 OLD_APP_FOLDER = "DroidCommander"
 SUPPORTED = ("BB8", "BB9E", "R2D2", "R2Q5")  # Star Wars droids (existing behaviour + tests)
@@ -508,6 +508,11 @@ class FreshBleakAdapter:
             svcs = self._dev.services
             uuids = {c.uuid.lower() for sv in svcs for c in sv.characteristics}
             log("[ble] %s connected, %d characteristics discovered" % (address, len(uuids)))
+            for sv in svcs:
+                for c in sv.characteristics:
+                    descs = [getattr(d, "uuid", "?") for d in (getattr(c, "descriptors", None) or [])]
+                    log("[ble] char %s handle=%s props=%s descs=%s" % (
+                        c.uuid, getattr(c, "handle", "?"), list(getattr(c, "properties", []) or []), descs))
             breadcrumb("connect: services discovered %s (%d chars)" % (address, len(uuids)))
             need = {"00020005-574f-4f20-5370-6865726f2121", "00010002-574f-4f20-5370-6865726f2121"}
             missing = [u for u in need if u not in uuids]
@@ -536,10 +541,46 @@ class FreshBleakAdapter:
             pass
 
     def set_callback(self, uuid, cb):
-        self._exec(self._dev.start_notify(uuid, cb))
+        log("[ble] start_notify %s" % uuid)
+        try:
+            self._exec(self._dev.start_notify(uuid, cb), 20)
+            log("[ble] start_notify ok %s" % uuid)
+        except Exception as e:
+            log("[ble] start_notify FAILED %s: %s" % (uuid, format_ble_error(e)))
+            raise
 
     def write(self, uuid, data):
-        self._exec(self._dev.write_gatt_char(uuid, data, True))
+        n = len(data) if data is not None else 0
+        log("[ble] write %s len=%d" % (uuid, n))
+        try:
+            self._exec(self._write_char(uuid, data), 15)
+            log("[ble] write ok %s len=%d" % (uuid, n))
+        except Exception as e:
+            log("[ble] write FAILED %s len=%d: %s" % (uuid, n, format_ble_error(e)))
+            raise
+
+    async def _write_char(self, uuid, data):
+        """On Android prefer write-without-response when the characteristic
+        supports it. Sphero V2 replies arrive as notifications, and waiting
+        for Android's onCharacteristicWrite on a no-response write can hang
+        the adapter packet thread so later drive/aim/matrix commands never go out.
+        """
+        char = None
+        try:
+            if getattr(self._dev, "services", None) is not None:
+                char = self._dev.services.get_characteristic(uuid)
+        except Exception as e:
+            log("[ble] get_characteristic %s: %s" % (uuid, e))
+        props = list(getattr(char, "properties", []) or []) if char is not None else []
+        if is_android() and char is not None and "write-without-response" in props:
+            response = False
+        elif is_android() and char is not None and "write" not in props and "write-without-response" in props:
+            response = False
+        else:
+            response = "write" in props if (is_android() and props) else True
+        if is_android():
+            log("[ble] write plan %s props=%s response=%s" % (uuid, props, response))
+        await self._dev.write_gatt_char(uuid, data, response)
 
 
 class RealDroid:
@@ -617,6 +658,9 @@ class RealDroid:
 
     def drive(self, heading, speed):
         self._drive = (int(heading) % 360, int(max(-255, min(255, speed))))
+        if abs(speed) >= 8 or getattr(self, "_logged_drive", None) != self._drive:
+            log("[%s] UI drive heading=%d speed=%d" % (self.name, self._drive[0], self._drive[1]))
+            self._logged_drive = self._drive
 
     def restabilize(self):
         self._q.put(("restabilize", None))
@@ -634,6 +678,7 @@ class RealDroid:
         self._q.put(("led", rgb))
 
     def aim(self, arg):
+        log("[%s] UI aim %r" % (self.name, arg))
         self._q.put(("aim", arg))
 
     def set_volume(self, v):
@@ -651,6 +696,7 @@ class RealDroid:
         return self.battery
 
     def matrix_cmd(self, cmd):
+        log("[%s] UI matrix %r" % (self.name, cmd if not isinstance(cmd, (bytes, bytearray)) else type(cmd)))
         self._q.put(("matrix", cmd))
 
     def compass_calibrate(self):
@@ -699,7 +745,10 @@ class RealDroid:
         try:
             from spherov2.sphero_edu import SpheroEduAPI, EventType
             from spherov2.types import Color
-            log("[%s] connecting: model=%s address=%s (wake + start-up state via SpheroEduAPI)" % (self.name, self.model, getattr(self.toy, "address", "?")))
+            log("[%s] connecting: model=%s address=%s handshake=%s send=%s" % (
+                self.name, self.model, getattr(self.toy, "address", "?"),
+                getattr(type(self.toy), "_handshake", ()),
+                getattr(self.toy, "_send_uuid", getattr(type(self.toy), "_send_uuid", "?"))))
             breadcrumb("connect: SpheroEduAPI enter %s" % self.name)
             with SpheroEduAPI(self.toy) as api:
                 breadcrumb("connect: SpheroEduAPI connected %s" % self.name)
@@ -794,9 +843,12 @@ class RealDroid:
     def _wake_up(self):
         """Wake fully: wake again after a pause, stabilization on, tripod for R2s (spherov2 toy methods)."""
         t = self.toy
+        log("[%s] wake sequence: Power.wake, then stabilization" % self.name)
+        breadcrumb("connect: wake %s" % self.name)
         self._safe(lambda: t.wake(), "wake")
         time.sleep(0.6)
         self._apply_stabilization()
+        log("[%s] wake sequence done" % self.name)
         if hasattr(t, "perform_leg_action"):
             from spherov2.commands.animatronic import R2LegActions
             self._safe(lambda: t.perform_leg_action(R2LegActions.THREE_LEGS), "tripod")

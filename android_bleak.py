@@ -554,7 +554,14 @@ def _patch_bleak_jni():
     client.BleakClientP4Android.write_gatt_descriptor = _write_desc
 
     async def _start_notify(self, characteristic, callback, **kwargs):
-        self._subscriptions[characteristic.handle] = callback
+        def _logged(data, orig=callback, uuid=getattr(characteristic, "uuid", "?"), handle=getattr(characteristic, "handle", "?")):
+            try:
+                n = len(data) if data is not None else 0
+            except Exception:
+                n = "?"
+            _log("[ble] notify cb %s handle=%s len=%s" % (uuid, handle, n))
+            return orig(data)
+        self._subscriptions[characteristic.handle] = _logged
         gatt = _gatt(self)
         if gatt is None:
             raise BleakError("Not connected")
@@ -594,6 +601,148 @@ def _patch_bleak_jni():
     client.BleakClientP4Android.start_notify = _start_notify
     client.BleakClientP4Android.stop_notify = _stop_notify
     _log("patched p4android start_notify/stop_notify to use CCCD 0x2902")
+
+    def _java_bytes(value):
+        if value is None:
+            return bytearray()
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytearray(value)
+        if isinstance(value, (list, tuple)):
+            return bytearray((int(x) & 0xFF) for x in value)
+        for conv in (
+            lambda: bytearray(value.tolist()),
+            lambda: bytearray(bytes(value)),
+            lambda: bytearray((int(x) & 0xFF) for x in list(value)),
+        ):
+            try:
+                return conv()
+            except Exception:
+                continue
+        _log("could not convert notify/write value %r %s" % (type(value), value))
+        return bytearray()
+
+    orig_changed = client._PythonBluetoothGattCallback.onCharacteristicChanged
+
+    def _on_changed(self, handle, value):
+        try:
+            handle = int(handle)
+        except Exception:
+            pass
+        data = _java_bytes(value)
+        subs = getattr(self._client, "_subscriptions", {}) or {}
+        cb = subs.get(handle)
+        if cb is None:
+            for k, v in list(subs.items()):
+                try:
+                    if int(k) == int(handle):
+                        cb = v
+                        break
+                except Exception:
+                    continue
+        if cb is None:
+            _log("[ble] notify handle=%s len=%d but no subscription (have %s)"
+                 % (handle, len(data), list(subs.keys())))
+            return
+        _log("[ble] notify handle=%s len=%d" % (handle, len(data)))
+
+        def _run(cb=cb, data=data):
+            try:
+                cb(data)
+            except TypeError:
+                # User callback might still be (sender, data)
+                try:
+                    cb(None, data)
+                except Exception:
+                    _log("notify callback: " + traceback.format_exc())
+            except Exception:
+                _log("notify callback: " + traceback.format_exc())
+
+        try:
+            self._loop.call_soon_threadsafe(_run)
+        except Exception:
+            _log("notify dispatch: " + traceback.format_exc())
+
+    # Keep jnius method metadata so Java can still find the callback.
+    if hasattr(orig_changed, "__dict__"):
+        _on_changed.__dict__.update(orig_changed.__dict__)
+    for attr in ("__javasig__", "__javamethod__", "java_func"):
+        if hasattr(orig_changed, attr):
+            try:
+                setattr(_on_changed, attr, getattr(orig_changed, attr))
+            except Exception:
+                pass
+    _on_changed.__name__ = "onCharacteristicChanged"
+    client._PythonBluetoothGattCallback.onCharacteristicChanged = _on_changed
+    _prev_cb_init = client._PythonBluetoothGattCallback.__init__
+
+    def _cb_init_bind(self, bleak_client, loop):
+        _prev_cb_init(self, bleak_client, loop)
+        # Bind on the instance too, in case jnius already snapshotted the class.
+        self.onCharacteristicChanged = _on_changed.__get__(self, type(self))
+
+    client._PythonBluetoothGattCallback.__init__ = _cb_init_bind
+
+    orig_write_char = client.BleakClientP4Android.write_gatt_char
+
+    async def _write_gatt_char(self, characteristic, data, response):
+        """Write on the HandlerThread. Prefer not waiting for a GATT write
+        callback when using write-without-response — Android often never
+        delivers onCharacteristicWrite for WRITE_TYPE_NO_RESPONSE, which
+        would stall spherov2's packet thread after a successful connect.
+        """
+        from bleak.backends.p4android import defs
+        gatt = _gatt(self)
+        callbacks = getattr(self, "_BleakClientP4Android__callbacks", None)
+        if gatt is None:
+            raise BleakError("Not connected")
+        payload = _java_bytes(data)
+        write_type = (
+            defs.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            if response
+            else defs.BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        )
+        uuid = getattr(characteristic, "uuid", "?")
+        handle = getattr(characteristic, "handle", "?")
+        _log("[ble] gatt write %s handle=%s len=%d response=%s" % (uuid, handle, len(payload), response))
+
+        def do_write():
+            obj = characteristic.obj
+            try:
+                obj.setWriteType(write_type)
+            except Exception:
+                pass
+            # Android 13+ (API 33): writeCharacteristic(char, byte[], writeType) -> int
+            try:
+                status = gatt.writeCharacteristic(obj, payload, write_type)
+                if status is True or status == 0 or status == defs.BluetoothGatt.GATT_SUCCESS:
+                    return True
+                if status is False:
+                    return False
+                _log("[ble] writeCharacteristic(API33) status=%s for %s" % (status, uuid))
+                return status == 0
+            except Exception as e:
+                _log("[ble] API33 writeCharacteristic not used: %s" % e)
+            try:
+                obj.setValue(payload)
+            except Exception as e:
+                _log("[ble] setValue failed: %s" % e)
+                raise
+            return bool(gatt.writeCharacteristic(obj))
+
+        if response and callbacks is not None:
+            await callbacks.perform_and_wait(
+                dispatchApi=lambda *a, **k: do_write(),
+                dispatchParams=(),
+                resultApi=("onCharacteristicWrite", characteristic.handle),
+            )
+        else:
+            ok = run_on_ble_handler(do_write)
+            if not ok:
+                raise BleakError("writeCharacteristic failed for %s" % uuid)
+        _log("[ble] gatt write ok %s len=%d response=%s" % (uuid, len(payload), response))
+
+    client.BleakClientP4Android.write_gatt_char = _write_gatt_char
+    _log("patched p4android write_gatt_char and notify dispatch")
 
     _patched_bleak = True
     _log("bleak p4android JNI calls routed through BLE HandlerThread")

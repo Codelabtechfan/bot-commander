@@ -55,7 +55,23 @@ public final class PythonBluetoothGattCallback extends BluetoothGattCallback
     @Override
     public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status)
     {
-        callback.onCharacteristicRead(characteristic.getInstanceId(), status, characteristic.getValue());
+        byte[] value = characteristic.getValue();
+        if (value == null) {
+            value = new byte[0];
+        }
+        callback.onCharacteristicRead(characteristic.getInstanceId(), status, value);
+    }
+
+    @Override
+    public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value, int status)
+    {
+        if (value == null) {
+            value = characteristic.getValue();
+        }
+        if (value == null) {
+            value = new byte[0];
+        }
+        callback.onCharacteristicRead(characteristic.getInstanceId(), status, value);
     }
 
     @Override
@@ -67,7 +83,25 @@ public final class PythonBluetoothGattCallback extends BluetoothGattCallback
     @Override
     public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic)
     {
-        callback.onCharacteristicChanged(characteristic.getInstanceId(), characteristic.getValue());
+        byte[] value = characteristic.getValue();
+        if (value == null) {
+            value = new byte[0];
+        }
+        callback.onCharacteristicChanged(characteristic.getInstanceId(), value);
+    }
+
+    // Android 13+ (API 33). The framework calls this overload; the 2-arg
+    // default may see a null getValue(). Forward the provided bytes.
+    @Override
+    public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value)
+    {
+        if (value == null) {
+            value = characteristic.getValue();
+        }
+        if (value == null) {
+            value = new byte[0];
+        }
+        callback.onCharacteristicChanged(characteristic.getInstanceId(), value);
     }
 
     @Override
